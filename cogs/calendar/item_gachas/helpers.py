@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 import typst
 
-from ...elements import color_for_text
+from ...element import color_for_text
 from ..helpers import now_as_unix
 from .code import GACHA_IMAGE_PATH, TYPE_LABELS, timesystem_countdown
 
