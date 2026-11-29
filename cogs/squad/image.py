@@ -16,6 +16,7 @@ import struct
 from functools import lru_cache
 from typing import Dict, List, Optional
 
+from ..element import color_for_char
 from .codec import Build
 from .render import EMPTY_NAME
 
@@ -79,7 +80,7 @@ def _cell(slot: int, uuid: int, by_uuid: Dict[int, dict]) -> dict:
     char = by_uuid.get(uuid) if uuid else None
     if char:
         return {"slot": slot, "image": icon_path(uuid), "prefix": char["prev_name"], "name": char["full_name"],
-                "color": prefix_color(char["prev_name"])}
+                "color": color_for_char(char, prefix_color(char["prev_name"]))}
     return {"slot": slot, "image": None, "prefix": "", "name": EMPTY_NAME if not uuid else f"Unknown #{uuid}",
             "color": "#ffffff"}
 

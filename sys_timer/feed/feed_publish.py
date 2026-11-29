@@ -1,3 +1,29 @@
+"""
+Publica un resumen de lo último del juego en un repo de GitHub.
+
+Se ejecuta al final de cada ciclo de feeds (ver __base.run_all_feeds) y hace:
+
+    1. Lee las noticias ya escaneadas (sys_save/http/news.json y xcom.json).
+    2. Extrae las fechas de cada noticia (schedule_*).
+    3. Arma las 6 entradas de "lo último" y las guarda en sys_save/last.json:
+         tweet_latest       "[X - @KJ8_THEGAME_EN] <texto hasta el primer \\n\\n>"
+         event_latest       "[NEW EVENT] <título>"      (solo eventos que no hayan expirado)
+         event_next_leave   "[LEAVES SOON] <título>"    (el próximo evento en irse)
+         banner_latest      "[NEW GACHA] <título>"      (solo gachas que no hayan expirado)
+         banner_next_leave  "[LEAVES SOON] <título>"    (el próximo gacha en irse)
+         article_latest     "[NEW ARTICLE] <título>"    (cualquier categoría; nunca una noticia ya usada arriba)
+       Cada una con: entry (id), text, http (fuente), icon (miniatura en base64),
+       item_posted y item_expire (unix; 0 = no caduca). Es el formato que lee /api/news de la Activity.
+    4. Sube el archivo al repo SOLO si cambió algo real (checksum sin imagen).
+
+Nada de esto debe romper los feeds: cualquier error se registra y se sigue.
+
+.env:
+    git_news_folder = usuario/repo            (archivo en la raíz del repo)
+                    = usuario/repo/carpeta    (archivo dentro de esa carpeta)
+    git_news_token  = token fine-grained con permiso "Contents: Read and write"
+    git_news_branch = (opcional) rama; por defecto la rama principal
+"""
 import asyncio
 import base64
 import hashlib
@@ -8,64 +34,105 @@ import time
 from typing import Any, Dict, List, Optional
 
 import requests
-from PIL import Image, ImageOps
 from logger import log
 
 from .__feed import as_int, load_json, save_json
 
+# -------------------------------------------------
+# CONFIGURACIÓN
+# -------------------------------------------------
 NEWS_FILE = "sys_save/http/news.json"
 XCOM_FILE = "sys_save/http/xcom.json"
 LAST_FILE = "sys_save/last.json"
 REMOTE_NAME = "last.json"
 
 TWEET_ACCOUNT = "kj8_thegame_en"
-NEWS_LINK = "https://info.kj8-thegame.com/news/{uuid}?language=en&platform=jakdf_discord_application"
+NEWS_LINK = "https://info.kj8-thegame.com/news/{uuid}?language=en"
+TWEET_IMAGE = "https://fxtwitter.com/i/status/{uuid}.webp"
 
-CANVAS_W = 640              # 16:9 exacto (640x360)
-CANVAS_H = 360
-THUMB_QUALITY = 75
+THUMB_SIZE = 480            # px (lado mayor)
+THUMB_QUALITY = 70
 IMAGE_TIMEOUT = 15
 GITHUB_TIMEOUT = 20
 GITHUB_API = "https://api.github.com"
 HEADERS = {"User-Agent": "kaijuno8_feed_testing | Discord: @mnight4"}
+
+ROLES = (
+    "tweet_latest",
+    "event_latest",
+    "event_next_leave",
+    "banner_latest",
+    "banner_next_leave",
+    "article_latest",
+)
+TWEET_LABEL = "[X - @KJ8_THEGAME_EN]"
+LABELS = {
+    "event_latest": "[NEW EVENT]",
+    "event_next_leave": "[LEAVES SOON]",
+    "banner_latest": "[NEW GACHA]",
+    "banner_next_leave": "[LEAVES SOON]",
+    "article_latest": "[NEW ARTICLE]",
+}
 
 
 def _env(name: str) -> str:
     return (os.getenv(name.upper()) or os.getenv(name.lower()) or "").strip()
 
 
-def _resolve_expire(article: dict) -> int:
-    kind = (article.get("article_type") or "").lower().strip()
-    meta = article.get("metadata") or {}
+# -------------------------------------------------
+# FECHAS (schedule_*) A PARTIR DE article_unix
+# -------------------------------------------------
+def schedule_for(article: dict) -> Dict[str, Optional[int]]:
+    """
+    maintenance / update : schedule_start
+    event                : schedule_start, schedule_leave
+    gacha                : schedule_start, schedule_pull_end, schedule_sell_end
+
+    Las reglas del gacha son las mismas que usa feed_news.build_gacha_info_text.
+    Lo que no se pueda deducir queda en None (mejor vacío que inventado).
+    """
+    kind = (article.get("article_type") or "").lower()
+    unix: List[int] = sorted({as_int(u) for u in (article.get("article_unix") or []) if as_int(u) > 0})
+    first = unix[0] if unix else None
+
+    if kind in ("maintenance", "update"):
+        return {"schedule_start": first}
+
+    if kind == "event":
+        return {"schedule_start": first, "schedule_leave": unix[-1] if len(unix) >= 2 else None}
 
     if kind == "gacha":
-        candidates = [meta.get("banner"), meta.get("event"), meta.get("store")]
-        valid = [int(x) for x in candidates if x]
-        if valid:
-            return max(valid)
-    elif kind in ("maintenance", "update"):
-        candidates = [meta.get("time_back"), meta.get("time_post")]
-        valid = [int(x) for x in candidates if x]
-        if valid:
-            return max(valid)
+        text = "\n".join(str(i) for i in (article.get("article_item") or [])).lower()
+        pull = "__availability period__" in text
+        shop = "exchange period" in text
+        out = {"schedule_start": first, "schedule_pull_end": None, "schedule_sell_end": None}
+        if pull and shop and len(unix) == 3:        # release, gacha leave, store leave
+            out["schedule_pull_end"], out["schedule_sell_end"] = unix[1], unix[2]
+        elif pull and not shop and len(unix) == 3:  # release, event leave, gacha leave
+            out["schedule_pull_end"] = unix[2]
+        elif pull and not shop and len(unix) == 2:  # release, gacha leave
+            out["schedule_pull_end"] = unix[1]
+        return out
 
-    unix_list = [as_int(u) for u in (article.get("article_unix") or []) if as_int(u) > 0]
-    if unix_list:
-        return max(unix_list)
-    return as_int(article.get("article_time"))
+    return {}
 
 
+# -------------------------------------------------
+# ENTRADAS
+# -------------------------------------------------
 def _news_entry(article: dict) -> dict:
+    """Noticia con sus fechas (schedule_*) para decidir; ``_finalize`` la deja en el formato publicado."""
     uuid = str(article.get("article_uuid") or "")
-    return {
-        "entry": uuid,
-        "text": (article.get("article_name") or "").strip(),
+    entry = {
+        "id": uuid,
+        "type": (article.get("article_type") or "").lower(),
+        "title": " ".join(str(article.get("article_name") or "").split()),
         "http": NEWS_LINK.format(uuid=uuid),
-        "icon": None,
-        "expire": _resolve_expire(article),
-        "_posted": as_int(article.get("article_time")),
-        "_image_src": article.get("article_logo"),
+        "posted": as_int(article.get("article_time")),
+        "image_src": article.get("article_logo"),     # solo para descargar; no se publica
     }
+    entry.update(schedule_for(article))
+    return entry
 
 
 def _tweet_entry(xcom: dict) -> Optional[dict]:
@@ -75,79 +142,86 @@ def _tweet_entry(xcom: dict) -> Optional[dict]:
         return None
     post = max(posts.values(), key=lambda p: as_int(p.get("uuid")))
     uuid = str(post.get("uuid") or "")
+    # Título: lo primero que sale antes del primer doble salto de línea.
     text = (post.get("text") or "").replace("\r\n", "\n").strip()
-
-    media_all = ((post.get("media") or {}).get("all") or {})
-    img_src = media_all.get("thumbnail_url") or media_all.get("url")
-
+    head = text.split("\n\n", 1)[0].strip()
     return {
         "entry": uuid,
-        "text": text.split("\n\n", 1)[0].strip(),
+        "text": f"{TWEET_LABEL} {head}".strip(),
         "http": post.get("link") or f"https://x.com/i/status/{uuid}",
-        "icon": None,
-        "expire": 0,
-        "_image_src": img_src,
+        "item_posted": as_int(post.get("time") or post.get("created") or 0),
+        "item_expire": 0,
+        "image_src": TWEET_IMAGE.format(uuid=uuid),
+    }
+
+
+def _finalize(role: str, e: Optional[dict], expire_key: Optional[str]) -> Optional[dict]:
+    if not e:
+        return None
+    return {
+        "entry": e["id"],
+        "text": f"{LABELS[role]} {e['title']}".strip(),
+        "http": e["http"],
+        "item_posted": e["posted"],
+        "item_expire": (e.get(expire_key) or 0) if expire_key else 0,
+        "image_src": e.get("image_src"),
     }
 
 
 def select_entries(news: Dict[str, dict], xcom: Dict[str, Any], now: int) -> Dict[str, Optional[dict]]:
+    """Elige las 6 entradas. Función pura (sin red ni disco) para poder probarla."""
     entries = [_news_entry(a) for a in news.values() if a.get("article_uuid")]
 
-    def latest_by_types(*types: str) -> Optional[dict]:
-        wanted = {t.lower() for t in types}
-        matched = [
-            e for e in entries
-            if (news[e["entry"]].get("article_type") or "").lower().strip() in wanted
-        ]
-        return max(matched, key=lambda e: e["_posted"], default=None)
+    def of(*types: str) -> List[dict]:
+        return [e for e in entries if e["type"] in types]
 
-    # Última noticia de actualización/mantenimiento solo si existe y no ha expirado
-    service_candidates = []
-    for a in news.values():
-        if not a.get("article_uuid"):
-            continue
-        if (a.get("article_type") or "").lower().strip() in ("maintenance", "update"):
-            meta = a.get("metadata") or {}
-            exp = max(
-                [int(x) for x in (meta.get("time_back"), meta.get("time_post")) if x],
-                default=0,
-            )
-            if exp > now:
-                service_candidates.append(_news_entry(a))
-    service_latest = max(service_candidates, key=lambda e: e["_posted"], default=None)
+    def latest(items: List[dict]) -> Optional[dict]:
+        return max(items, key=lambda e: e["posted"], default=None)
 
-    result: Dict[str, Optional[dict]] = {
-        "tweet_latest": _tweet_entry(xcom),
-        "event_latest": latest_by_types("event"),
-        "gacha_latest": latest_by_types("gacha"),
-        "news_latest": latest_by_types("news", "", "unknown"),
+    def next_leaving(items: List[dict], key: str) -> Optional[dict]:
+        pending = [e for e in items if (e.get(key) or 0) > now]
+        return min(pending, key=lambda e: e[key], default=None)
+
+    def not_expired(items: List[dict], key: str) -> List[dict]:
+        # Sin fecha de salida conocida no se puede decir que expiró: se conserva.
+        return [e for e in items if not e.get(key) or e[key] > now]
+
+    events = not_expired(of("event"), "schedule_leave")
+    banners = not_expired(of("gacha"), "schedule_pull_end")
+    chosen = {
+        "event_latest": latest(events),
+        "event_next_leave": next_leaving(events, "schedule_leave"),
+        "banner_latest": latest(banners),
+        "banner_next_leave": next_leaving(banners, "schedule_pull_end"),
     }
-    if service_latest is not None:
-        result["service_latest"] = service_latest
+    used = {e["id"] for e in chosen.values() if e}
+    article = latest([e for e in entries if e["id"] not in used])      # cualquier categoría, sin repetir ids
 
-    return result
+    return {
+        "tweet_latest": _tweet_entry(xcom),
+        "event_latest": _finalize("event_latest", chosen["event_latest"], "schedule_leave"),
+        "event_next_leave": _finalize("event_next_leave", chosen["event_next_leave"], "schedule_leave"),
+        "banner_latest": _finalize("banner_latest", chosen["banner_latest"], "schedule_pull_end"),
+        "banner_next_leave": _finalize("banner_next_leave", chosen["banner_next_leave"], "schedule_pull_end"),
+        "article_latest": _finalize("article_latest", article, None),
+    }
 
 
 # -------------------------------------------------
-# IMÁGENES: Conversión 16:9 con fondo negro
+# IMÁGENES: miniatura en base64, descargada UNA sola vez por noticia
 # -------------------------------------------------
-def make_thumbnail_16_9(data: bytes) -> Optional[str]:
+def make_thumbnail(data: bytes) -> Optional[str]:
     try:
+        from PIL import Image
+
         with Image.open(io.BytesIO(data)) as img:
             img.seek(0)
-            rgb = img.convert("RGB")
-            # Escala manteniendo proporción dentro de 640x360 y rellena bandas con negro (#000000)
-            fitted = ImageOps.pad(
-                rgb,
-                (CANVAS_W, CANVAS_H),
-                method=Image.Resampling.LANCZOS,
-                color=(0, 0, 0),
-                centering=(0.5, 0.5),
-            )
+            img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
+            img.thumbnail((THUMB_SIZE, THUMB_SIZE))
             out = io.BytesIO()
-            fitted.save(out, "WEBP", quality=THUMB_QUALITY, method=4)
+            img.save(out, "WEBP", quality=THUMB_QUALITY, method=4)
     except Exception as e:
-        log(f"[PUBLISH]: Thumbnail 16:9 failed: {e}", "feed", level="CRIT", show=False)
+        log(f"[PUBLISH]: Thumbnail failed: {e}", "feed", level="CRIT", show=False)
         return None
     return "data:image/webp;base64," + base64.b64encode(out.getvalue()).decode("ascii")
 
@@ -159,7 +233,7 @@ def download_thumbnail(url: Optional[str]) -> Optional[str]:
         resp = requests.get(url, headers=HEADERS, timeout=IMAGE_TIMEOUT, allow_redirects=True)
         if resp.status_code != 200 or not resp.content:
             return None
-        return make_thumbnail_16_9(resp.content)
+        return make_thumbnail(resp.content)
     except Exception as e:
         log(f"[PUBLISH]: Image download failed [{url}]: {e}", "feed", level="CRIT", show=False)
         return None
@@ -167,40 +241,46 @@ def download_thumbnail(url: Optional[str]) -> Optional[str]:
 
 def attach_images(entries: Dict[str, Optional[dict]], previous: Dict[str, Optional[dict]]) -> None:
     """
-    Solo descarga y convierte a 16:9 si el 'entry' cambió respecto a la ejecución previa.
+    Reutiliza la miniatura de la ejecución anterior cuando el id no cambió
+    (así el hash temporal de la URL original no importa). Solo descarga lo nuevo.
     """
     cache = {
-        e["entry"]: e["icon"]
+        str(e.get("entry") or e.get("id")): e.get("icon") or e.get("image")
         for e in (previous or {}).values()
-        if isinstance(e, dict) and e.get("entry") and e.get("icon")
+        if isinstance(e, dict) and (e.get("entry") or e.get("id")) and (e.get("icon") or e.get("image"))
     }
     fetched: Dict[str, Optional[str]] = {}
-    for item in entries.values():
-        if not item:
+    for entry in entries.values():
+        if not entry:
             continue
-        uid = item["entry"]
+        uid = str(entry["entry"])
         if uid not in cache and uid not in fetched:
-            fetched[uid] = download_thumbnail(item.get("_image_src"))
-        item["icon"] = cache.get(uid) or fetched.get(uid)
-        item.pop("_image_src", None)
-        item.pop("_posted", None)
+            fetched[uid] = download_thumbnail(entry.get("image_src"))
+        icon = cache.get(uid) or fetched.get(uid)
+        entry.pop("image_src", None)
+        if icon:
+            entry["icon"] = icon
 
 
+# -------------------------------------------------
+# CHECKSUM (sin imágenes: sus URLs/bytes no deben provocar subidas)
+# -------------------------------------------------
 def checksum(news_list: Dict[str, Optional[dict]]) -> str:
     stable = {}
-    for key, e in news_list.items():
+    for role in ROLES:
+        e = news_list.get(role)
         if e is None:
-            stable[key] = None
+            stable[role] = None
             continue
         item = {k: v for k, v in e.items() if k != "icon"}
-        item["has_icon"] = bool(e.get("icon"))
-        stable[key] = item
+        item["has_image"] = bool(e.get("icon"))
+        stable[role] = item
     raw = json.dumps(stable, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 # -------------------------------------------------
-# GITHUB API
+# GITHUB (API de Contents: no requiere git instalado)
 # -------------------------------------------------
 def _target():
     folder = _env("git_news_folder").strip("/")
@@ -216,7 +296,7 @@ def _target():
 def upload(text: str) -> bool:
     target = _target()
     if target is None:
-        log("[PUBLISH]: git_news_folder / git_news_token not set; upload skipped.", "feed", level="WARN", show=False)
+        log("[PUBLISH]: git_news_folder / git_news_token not set; upload skipped.", "feed", show=False)
         return False
     repo, path, token, branch = target
     url = f"{GITHUB_API}/repos/{repo}/contents/{path}"
@@ -236,7 +316,7 @@ def upload(text: str) -> bool:
             if got.status_code == 200:
                 sha = got.json().get("sha")
             elif got.status_code != 404:
-                log(f"[PUBLISH]: GitHub GET failed [{got.status_code}] {got.text[:250]}", "feed", level="CRIT", show=False)
+                log(f"[PUBLISH]: GitHub GET failed [{got.status_code}]", "feed", level="CRIT", show=False)
                 return False
 
             body: Dict[str, Any] = {"message": "Update latest game news", "content": content}
@@ -246,19 +326,22 @@ def upload(text: str) -> bool:
                 body["branch"] = branch
             put = requests.put(url, headers=headers, json=body, timeout=GITHUB_TIMEOUT)
             if put.status_code in (200, 201):
-                log(f"[PUBLISH]: GitHub upload OK -> {repo}/{path}", "feed", show=False)
                 return True
             if put.status_code in (409, 422) and attempt == 1:
-                continue
-            log(f"[PUBLISH]: GitHub PUT failed [{put.status_code}] {put.text[:250]}", "feed", level="CRIT", show=False)
+                continue                                  # el sha cambió entre medias: reintento
+            log(f"[PUBLISH]: GitHub PUT failed [{put.status_code}] {put.text[:200]}", "feed", level="CRIT", show=False)
             return False
         except Exception as e:
-            log(f"[PUBLISH]: GitHub error: {type(e).__name__}: {e}", "feed", level="CRIT", show=False)
+            log(f"[PUBLISH]: GitHub error: {type(e).__name__}", "feed", level="CRIT", show=False)
             return False
     return False
 
 
+# -------------------------------------------------
+# FLUJO PRINCIPAL
+# -------------------------------------------------
 def publish_sync(now: Optional[int] = None) -> str:
+    """Devuelve 'unchanged', 'uploaded', 'saved' (solo local) o 'failed'."""
     now = int(now if now is not None else time.time())
     news = load_json(NEWS_FILE, {})
     xcom = load_json(XCOM_FILE, {})
@@ -277,6 +360,8 @@ def publish_sync(now: Optional[int] = None) -> str:
     payload = {"last_checksum_sent": new_sum, "news_list": entries}
     ok = upload(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
 
+    # Si la subida falla (o no hay token) se guarda lo nuevo pero con el checksum
+    # anterior: en el próximo ciclo se vuelve a intentar.
     local = {"last_checksum_sent": new_sum if ok else sent_sum, "news_list": entries}
     if local != previous:
         save_json(LAST_FILE, local)
