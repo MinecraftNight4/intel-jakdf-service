@@ -1,0 +1,7 @@
+discord.py>=2.6
+python-dotenv
+requests
+beautifulsoup4
+typst
+Pillow
+google-genai
