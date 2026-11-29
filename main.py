@@ -10,6 +10,7 @@ from sys_timer.scheduler import (
     register_refresher,
     set_feed_callback, run_full_cycle)
 from logger import log
+from cogs.squad import ACTIVITY_APP_ID
 
 load_dotenv()
 
@@ -56,6 +57,28 @@ class KaijuBot(commands.Bot):
             except Exception as e:
                 log(f"  ✗ {ext} → {e}", "main", level="CRIT")
 
+    async def _ensure_entry_point(self):
+        """
+        El boton para lanzar la Activity es un comando "Entry Point" (tipo 4). ``tree.sync()`` reemplaza TODOS los
+        comandos de la app y, como ese no esta en el codigo, Discord lo borra: el boton desaparece. Aqui se vuelve a
+        crear si falta. Solo en la aplicacion que tiene la Activity (el bot experimental no la tiene).
+        """
+        if self.application_id != ACTIVITY_APP_ID:
+            return
+        try:
+            from discord.http import Route
+            route = Route("GET", "/applications/{app_id}/commands", app_id=self.application_id)
+            existing = await self.http.request(route)
+            if any(cmd.get("type") == 4 for cmd in existing):
+                return
+            route = Route("POST", "/applications/{app_id}/commands", app_id=self.application_id)
+            await self.http.request(route, json={
+                "name": "launch", "description": "Launch JAKDF INTEL", "type": 4, "handler": 2,   # 2 = Discord lanza la Activity
+            })
+            log("Comando de entrada de la Activity recreado (boton Launch)", "main")
+        except Exception as e:
+            log(f"No se pudo comprobar/crear el comando de entrada de la Activity: {e}", "main", level="CRIT")
+
     async def _sync_commands(self):
         # Sync global
         try:
@@ -77,6 +100,7 @@ class KaijuBot(commands.Bot):
         except Exception as e:
             log(f"Error cargando allow_feed_commands: {e}", "main", level="CRIT")
 
+        await self._ensure_entry_point()
         log("Cogs desplegados", "main")
 
     # --------------------------------------------------------
