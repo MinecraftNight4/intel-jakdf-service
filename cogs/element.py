@@ -1,12 +1,12 @@
 """
-Color de los prefijos de las unidades (``[Titulo]``), segun el PRIMER tipo de daño de la unidad en ``roster.json``.
+Color de los prefijos de las unidades (``[Titulo]``), segun el PRIMER elemento (``element``) de la unidad en ``roster.json``; si no tiene, el primer ``damage_type``.
 
 Los colores viven en ``sys_save/profile/prefix_colors.json`` (se crea con los valores de abajo si no existe y se
 recarga solo cuando lo editas)::
 
     {"damage_colors": {"water": "#73716b", "lightning": "#cdb800", ...}}
 
-Si una unidad no tiene tipo de daño conocido, se usa el color por hash de siempre (``fallback``).
+Si una unidad no tiene elemento ni tipo de daño conocido, se usa el color por hash de siempre (``fallback``).
 La Activity lee el mismo archivo: ``npm run sync`` lo copia a ``public/prefix_colors.json``.
 """
 import json
@@ -87,7 +87,7 @@ def color_for_types(types: Optional[Iterable[str]], fallback: str) -> str:
 
 
 def color_for_char(char: Optional[dict], fallback: str) -> str:
-    """``char``: una entrada de roster.json. Manda ``element``; si no tiene (o no hay color para él), ``damage_type``."""
+    """``char``: una entrada de roster.json Manda ``element``; si no tiene (o no hay color para él), ``damage_type``."""
     if not char:
         return fallback
     return color_for_types(list(char.get("element") or []) + list(char.get("damage_type") or []), fallback)

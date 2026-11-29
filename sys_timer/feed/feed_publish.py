@@ -37,7 +37,6 @@ import requests
 from logger import log
 
 from .__feed import as_int, load_json, save_json
-from web_get.news_schedule import schedule_for as scan_schedule
 
 # -------------------------------------------------
 # CONFIGURACIÓN
@@ -120,6 +119,20 @@ def schedule_for(article: dict) -> Dict[str, Optional[int]]:
 # -------------------------------------------------
 # ENTRADAS
 # -------------------------------------------------
+def _status_end_from_text(article: dict) -> Optional[int]:
+    """Misma lectura que cogs/calendar/item_status: fin del rango ``<t:a> - <t:b>`` o la hora única del "data update"."""
+    text = "".join(str(x) for x in (article.get("article_item") or [])).lower()
+    unix = [u for u in (as_int(x) for x in (article.get("article_unix") or [])) if 1_500_000_000 <= u <= 4_100_000_000]
+    for i, ts in enumerate(unix):
+        if i + 1 < len(unix):
+            nxt = unix[i + 1]
+            if f"<t:{ts}> - <t:{nxt}>" in text or f"<t:{ts}> 〜 <t:{nxt}>" in text:
+                return nxt
+        if f"a data update is scheduled for the following time:\n<t:{ts}>" in text:
+            return ts
+    return None
+
+
 def _status_expire(article: dict) -> Optional[int]:
     """
     Cuándo caduca un MANTENIMIENTO / ACTUALIZACIÓN: ``time_back`` (vuelve el servicio) y, si no existe, ``time_post``
@@ -130,8 +143,7 @@ def _status_expire(article: dict) -> Optional[int]:
         ts = as_int(article.get(key))
         if ts > 0:
             return ts
-    sched = scan_schedule(article)
-    return sched.get("schedule_leave") or sched.get("schedule_start") or None
+    return _status_end_from_text(article)
 
 
 def _news_entry(article: dict) -> dict:
