@@ -15,10 +15,11 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 import typst
 
+from ...elements import color_for_text
 from ..helpers import now_as_unix
 from .code import GACHA_IMAGE_PATH, TYPE_LABELS, timesystem_countdown
 
-TEMPLATE = os.path.join(os.path.dirname(__file__), "item_gachas/template.typ")
+TEMPLATE = os.path.join(os.path.dirname(__file__), "gacha_template.typ")
 FONT_DIR = os.path.dirname(GACHA_IMAGE_PATH)      # sys_save/calendar (bungee-regular.ttf)
 LOGO_DIR = os.path.join(FONT_DIR, "logos")
 COLS, CARD_W, GAP, PAD = 3, 340, 10, 12
@@ -56,7 +57,8 @@ def _char(raw: str) -> Dict[str, Any]:
     match = re.match(r"^(\[[^\]]+\])\s*(.*)$", (raw or "").strip())
     prefix = match.group(1).strip() if match else None
     name = (match.group(2).strip() if match else (raw or "").strip()) or prefix or ""
-    return {"prefix": prefix, "name": name, "color": _color_from_key(prefix or name)}
+    return {"prefix": prefix, "name": name,
+            "color": color_for_text(prefix or "", name, _color_from_key(prefix or name))}
 
 
 def _timers(banner: Dict[str, Any], now: int) -> List[Dict[str, Any]]:

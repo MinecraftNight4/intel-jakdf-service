@@ -37,6 +37,7 @@ import requests
 from logger import log
 
 from .__feed import as_int, load_json, save_json
+from web_get.news_schedule import schedule_for as scan_schedule
 
 # -------------------------------------------------
 # CONFIGURACIÓN
@@ -48,9 +49,8 @@ REMOTE_NAME = "last.json"
 
 TWEET_ACCOUNT = "kj8_thegame_en"
 NEWS_LINK = "https://info.kj8-thegame.com/news/{uuid}?language=en"
-TWEET_IMAGE = "https://fxtwitter.com/i/status/{uuid}.webp"
 
-THUMB_SIZE = 480            # px (lado mayor)
+THUMB_W, THUMB_H = 480, 270  # miniaturas siempre 16:9
 THUMB_QUALITY = 70
 IMAGE_TIMEOUT = 15
 GITHUB_TIMEOUT = 20
@@ -120,6 +120,20 @@ def schedule_for(article: dict) -> Dict[str, Optional[int]]:
 # -------------------------------------------------
 # ENTRADAS
 # -------------------------------------------------
+def _status_expire(article: dict) -> Optional[int]:
+    """
+    Cuándo caduca un MANTENIMIENTO / ACTUALIZACIÓN: ``time_back`` (vuelve el servicio) y, si no existe, ``time_post``
+    (la hora única, p. ej. "DATA UPDATE"). Si la noticia no trae esos campos se deducen del texto con las mismas
+    reglas que el calendario (fin del rango, o la hora única).
+    """
+    for key in ("time_back", "time_post"):
+        ts = as_int(article.get(key))
+        if ts > 0:
+            return ts
+    sched = scan_schedule(article)
+    return sched.get("schedule_leave") or sched.get("schedule_start") or None
+
+
 def _news_entry(article: dict) -> dict:
     """Noticia con sus fechas (schedule_*) para decidir; ``_finalize`` la deja en el formato publicado."""
     uuid = str(article.get("article_uuid") or "")
@@ -132,7 +146,26 @@ def _news_entry(article: dict) -> dict:
         "image_src": article.get("article_logo"),     # solo para descargar; no se publica
     }
     entry.update(schedule_for(article))
+    if entry["type"] in ("maintenance", "update"):
+        entry["schedule_status_end"] = _status_expire(article)
     return entry
+
+
+def _tweet_image(post: dict) -> Optional[str]:
+    """Imagen del tweet desde su ``media.all`` (en xcom.json es un dict; por si acaso también se acepta una lista)."""
+    media = (post.get("media") or {}).get("all")
+    items = [media] if isinstance(media, dict) else [m for m in (media or []) if isinstance(m, dict)]
+    best, best_area = None, -1
+    for item in items:
+        kind = str(item.get("type") or "").lower()
+        url = item.get("url") if kind in ("photo", "image") else (item.get("thumbnail_url") or None)
+        if not url:
+            continue
+        area = (item.get("width") or 0) * (item.get("height") or 0)
+        if area > best_area:
+            best, best_area = url, area
+    # pbs.twimg.com: "name=orig" es enorme y la miniatura se reduce de todos modos
+    return best.replace("name=orig", "name=medium") if best else None
 
 
 def _tweet_entry(xcom: dict) -> Optional[dict]:
@@ -151,7 +184,7 @@ def _tweet_entry(xcom: dict) -> Optional[dict]:
         "http": post.get("link") or f"https://x.com/i/status/{uuid}",
         "item_posted": as_int(post.get("time") or post.get("created") or 0),
         "item_expire": 0,
-        "image_src": TWEET_IMAGE.format(uuid=uuid),
+        "image_src": _tweet_image(post),
     }
 
 
@@ -203,7 +236,7 @@ def select_entries(news: Dict[str, dict], xcom: Dict[str, Any], now: int) -> Dic
         "event_next_leave": _finalize("event_next_leave", chosen["event_next_leave"], "schedule_leave"),
         "banner_latest": _finalize("banner_latest", chosen["banner_latest"], "schedule_pull_end"),
         "banner_next_leave": _finalize("banner_next_leave", chosen["banner_next_leave"], "schedule_pull_end"),
-        "article_latest": _finalize("article_latest", article, None),
+        "article_latest": _finalize("article_latest", article, "schedule_status_end"),
     }
 
 
@@ -211,19 +244,34 @@ def select_entries(news: Dict[str, dict], xcom: Dict[str, Any], now: int) -> Dic
 # IMÁGENES: miniatura en base64, descargada UNA sola vez por noticia
 # -------------------------------------------------
 def make_thumbnail(data: bytes) -> Optional[str]:
+    """Imagen reducida para que quepa en 16:9 (THUMB_W x THUMB_H), centrada sobre fondo negro."""
     try:
         from PIL import Image
 
         with Image.open(io.BytesIO(data)) as img:
             img.seek(0)
-            img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
-            img.thumbnail((THUMB_SIZE, THUMB_SIZE))
+            img = img.convert("RGBA")
+            img.thumbnail((THUMB_W, THUMB_H))                      # solo reduce, conserva la proporción
+            canvas = Image.new("RGB", (THUMB_W, THUMB_H), (0, 0, 0))
+            canvas.paste(img, ((THUMB_W - img.width) // 2, (THUMB_H - img.height) // 2), img)   # alfa sobre negro
             out = io.BytesIO()
-            img.save(out, "WEBP", quality=THUMB_QUALITY, method=4)
+            canvas.save(out, "WEBP", quality=THUMB_QUALITY, method=4)
     except Exception as e:
         log(f"[PUBLISH]: Thumbnail failed: {e}", "feed", level="CRIT", show=False)
         return None
     return "data:image/webp;base64," + base64.b64encode(out.getvalue()).decode("ascii")
+
+
+def is_thumbnail_16_9(data_uri: Optional[str]) -> bool:
+    """¿Una miniatura guardada ya tiene el formato actual? (las de versiones anteriores se regeneran)."""
+    try:
+        from PIL import Image
+
+        raw = base64.b64decode(str(data_uri).split(",", 1)[1])
+        with Image.open(io.BytesIO(raw)) as img:
+            return img.size == (THUMB_W, THUMB_H)
+    except Exception:
+        return False
 
 
 def download_thumbnail(url: Optional[str]) -> Optional[str]:
@@ -247,7 +295,7 @@ def attach_images(entries: Dict[str, Optional[dict]], previous: Dict[str, Option
     cache = {
         str(e.get("entry") or e.get("id")): e.get("icon") or e.get("image")
         for e in (previous or {}).values()
-        if isinstance(e, dict) and (e.get("entry") or e.get("id")) and (e.get("icon") or e.get("image"))
+        if isinstance(e, dict) and (e.get("entry") or e.get("id")) and is_thumbnail_16_9(e.get("icon") or e.get("image"))
     }
     fetched: Dict[str, Optional[str]] = {}
     for entry in entries.values():

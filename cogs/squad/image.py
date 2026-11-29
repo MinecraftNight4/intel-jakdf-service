@@ -16,7 +16,7 @@ import struct
 from functools import lru_cache
 from typing import Dict, List, Optional
 
-from ..element import color_for_char
+from ..elements import color_for_char
 from .codec import Build
 from .render import EMPTY_NAME
 

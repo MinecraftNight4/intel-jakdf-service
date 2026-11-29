@@ -77,7 +77,7 @@ def damage_colors() -> Dict[str, str]:
 
 
 def color_for_types(types: Optional[Iterable[str]], fallback: str) -> str:
-    """Color del PRIMER tipo de la lista que tenga color; si ninguno, ``fallback``."""
+    """Color del PRIMER valor de la lista que tenga color; si ninguno, ``fallback``."""
     table = damage_colors()
     for kind in types or []:
         color = table.get(str(kind).strip().lower())
@@ -87,10 +87,10 @@ def color_for_types(types: Optional[Iterable[str]], fallback: str) -> str:
 
 
 def color_for_char(char: Optional[dict], fallback: str) -> str:
-    """``char``: una entrada de roster.json (usa ``damage_type`` y, si no hay, ``element``)."""
+    """``char``: una entrada de roster.json. Manda ``element``; si no tiene (o no hay color para él), ``damage_type``."""
     if not char:
         return fallback
-    return color_for_types(list(char.get("damage_type") or []) + list(char.get("element") or []), fallback)
+    return color_for_types(list(char.get("element") or []) + list(char.get("damage_type") or []), fallback)
 
 
 def _index():
