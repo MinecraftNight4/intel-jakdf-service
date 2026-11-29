@@ -131,6 +131,7 @@ class Profile(commands.GroupCog, name="profile"):
     @app_commands.command(name="display", description="See the characters (and dupes) you or another user have unlocked.")
     @app_commands.describe(user="Whose profile to see (default: yours)", private="Reply privately (default: True)")
     async def display(self, interaction: discord.Interaction, user: Optional[discord.User] = None, private: bool = True):
+        self.store.note_username(interaction.user.id, interaction.user.name)   # para que la Activity pueda buscarte
         if not private:
             now, channel = time.time(), interaction.channel_id
             if self._public_cooldowns.get(channel, 0) > now:
@@ -157,6 +158,7 @@ class Profile(commands.GroupCog, name="profile"):
     # ---------------- /profile edit ----------------
     @app_commands.command(name="edit", description="Edit your characters and dupes with a private panel.")
     async def edit(self, interaction: discord.Interaction):
+        self.store.note_username(interaction.user.id, interaction.user.name)   # para que la Activity pueda buscarte
         if not self.store.cached(interaction.user.id):
             await interaction.response.defer(ephemeral=True)
         try:

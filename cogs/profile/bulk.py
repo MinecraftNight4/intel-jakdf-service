@@ -116,7 +116,7 @@ class BulkView(ui.LayoutView):
     # ---------------- acciones ----------------
     def _on_status(self, select: ui.Select, uuid: int):
         async def callback(interaction: discord.Interaction):
-            self.store.set_status(self.user_id, uuid, int(select.values[0]))
+            self.store.set_status(self.user_id, uuid, int(select.values[0]), username=interaction.user.name)
             await interaction.response.edit_message(view=BulkView(self.store, self.user_id, self.page))
         return callback
 

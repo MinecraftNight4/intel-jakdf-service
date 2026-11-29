@@ -1,5 +1,7 @@
 # cogs/profile/remote.py
-"""Base de datos remota (Turso). Una fila por usuario: ``profiles(user_id, data, updated_at)``.
+"""Base de datos remota (Turso). Una fila por usuario: ``profiles(user_id, data, updated_at, username)``.
+
+``username`` (minusculas, con indice) lo usa la Activity para buscar jugadores por nombre; la columna se crea sola.
 
 Variables de entorno (en el ``.env`` del bot; nunca en el codigo):
     TURSO_DATABASE_URL   ``libsql://nombre-usuario.turso.io``
@@ -13,7 +15,7 @@ no se comparte nada entre hilos (los drivers no documentan seguridad entre hilos
 """
 import os
 from contextlib import closing
-from typing import Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS profiles ("
@@ -23,12 +25,21 @@ SCHEMA = (
     "CREATE INDEX IF NOT EXISTS idx_profiles_updated ON profiles(updated_at)",
 )
 
-# Solo escribe si el texto cambia de verdad: un guardado repetido no cuenta como fila escrita.
+# Solo escribe si cambia algo de verdad (el perfil o el nombre): un guardado repetido no cuenta como fila escrita.
+# ``updated_at`` solo se renueva si cambia el perfil; un username NULL no pisa el que ya hay.
 UPSERT = (
-    "INSERT INTO profiles(user_id, data, updated_at) VALUES(?, ?, ?) "
-    "ON CONFLICT(user_id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at "
-    "WHERE profiles.data != excluded.data"
+    "INSERT INTO profiles(user_id, data, updated_at, username) VALUES(?, ?, ?, ?) "
+    "ON CONFLICT(user_id) DO UPDATE SET data=excluded.data, "
+    "updated_at=CASE WHEN profiles.data != excluded.data THEN excluded.updated_at ELSE profiles.updated_at END, "
+    "username=COALESCE(excluded.username, profiles.username) "
+    "WHERE profiles.data != excluded.data OR profiles.username IS NOT COALESCE(excluded.username, profiles.username)"
 )
+# Solo filas que ya existen; si el nombre ya es ese, no cambia ninguna fila.
+SET_USERNAME = "UPDATE profiles SET username=? WHERE user_id=? AND username IS NOT ?"
+
+
+def normalize_username(name) -> Optional[str]:
+    return (str(name or "").strip().lower()[:64]) or None
 
 
 class RemoteError(Exception):
@@ -55,6 +66,10 @@ class DbApiRemote:
             if not self._ready:
                 for sql in SCHEMA:
                     conn.execute(sql)
+                columns = [str(row[1]) for row in _all(conn.execute("PRAGMA table_info(profiles)"))]
+                if "username" not in columns:
+                    conn.execute("ALTER TABLE profiles ADD COLUMN username TEXT")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_profiles_username ON profiles(username)")
                 conn.commit()
                 self._ready = True
             return conn
@@ -74,17 +89,25 @@ class DbApiRemote:
             raise RemoteError(f"{type(err).__name__}: {err}") from err
         return (str(rows[0][0]), int(rows[0][1])) if rows else None
 
-    def apply(self, upserts: Iterable[Tuple[int, str, int]], deletes: Iterable[int]) -> None:
-        """Guarda y borra perfiles en una sola transaccion."""
-        upserts, deletes = list(upserts), list(deletes)
-        if not (upserts or deletes):
+    def apply(self, upserts: Iterable[tuple], deletes: Iterable[int], usernames: Optional[Dict[int, str]] = None) -> None:
+        """Guarda y borra perfiles en una sola transaccion.
+
+        ``upserts``: (user_id, data, updated_at[, username]). ``usernames``: {user_id: nombre} para filas que ya existen.
+        """
+        upserts, deletes, usernames = list(upserts), list(deletes), dict(usernames or {})
+        if not (upserts or deletes or usernames):
             return
         try:
             with closing(self._open()) as conn:
                 for row in upserts:
-                    conn.execute(UPSERT, row)
+                    user_id, data, updated_at, *rest = row
+                    conn.execute(UPSERT, (user_id, data, updated_at, normalize_username(rest[0]) if rest else None))
                 for user_id in deletes:
                     conn.execute("DELETE FROM profiles WHERE user_id=?", (user_id,))
+                for user_id, name in usernames.items():
+                    name = normalize_username(name)
+                    if name:
+                        conn.execute(SET_USERNAME, (name, user_id, name))
                 conn.commit()
         except RemoteError:
             raise

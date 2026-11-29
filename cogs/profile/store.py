@@ -20,7 +20,7 @@ from typing import Dict, List, Optional, Tuple
 
 from . import codec
 from .codec import MAX_DUPES
-from .remote import RemoteError, TursoRemote
+from .remote import RemoteError, TursoRemote, normalize_username
 
 ROSTER_FILE = "sys_save/profile/roster.json"
 DB_FILE = "sys_save/profile/profile.db"
@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS profiles (
     synced      TEXT,                          -- ``data`` tal como esta en la nube (NULL = no esta alli)
     fetched_at  INTEGER NOT NULL DEFAULT 0,    -- ultima vez que se confirmo con la nube
     dirty_since INTEGER NOT NULL DEFAULT 0,    -- 0 = al dia; si no, desde cuando espera envio
-    touched     INTEGER NOT NULL DEFAULT 0     -- ultimo cambio local pendiente de enviar
+    touched     INTEGER NOT NULL DEFAULT 0,    -- ultimo cambio local pendiente de enviar
+    username    TEXT                           -- username tal como esta en la nube (NULL = aun no enviado)
 );
 CREATE INDEX IF NOT EXISTS idx_profiles_dirty ON profiles(dirty_since) WHERE dirty_since > 0;
 """
@@ -207,12 +208,15 @@ class ProfileStore:
         self.clock = clock
         self.remote = TursoRemote.from_env() if remote == "env" else remote
         self._refreshing = set()
+        self._names: Dict[int, str] = {}      # username pendiente de enviar a la nube {user_id: nombre}
         self._lock = threading.Lock()
         os.makedirs(os.path.dirname(db_file) or ".", exist_ok=True)
         with closing(self._connect()) as db:
             db.execute("PRAGMA journal_mode=WAL")
             with db:
                 db.executescript(_SCHEMA)
+                if "username" not in [r[1] for r in db.execute("PRAGMA table_info(profiles)")]:
+                    db.execute("ALTER TABLE profiles ADD COLUMN username TEXT")      # bases creadas antes de la busqueda
                 self.legacy_imported = self._import_legacy(db)
                 if self.remote:
                     # perfiles creados antes de tener nube: se envian una vez
@@ -339,8 +343,26 @@ class ProfileStore:
         await asyncio.to_thread(self._row, user_id, True)
 
     # ---------------- escritura ----------------
-    def set_status(self, user_id: int, character_uuid: int, dupes: int) -> None:
+    def note_username(self, user_id: int, username: Optional[str]) -> None:
+        """Anota el @username de quien usa el bot, para que la Activity pueda buscarlo.
+
+        No toca la base por si solo: solo deja el nombre pendiente si cambio respecto a lo ya enviado, y viaja en
+        el siguiente ``flush`` junto con lo demas (una sola transaccion). Sin perfil guardado no hay nada que buscar.
+        """
+        name = normalize_username(username)
+        if not name or self.remote is None:
+            return
+        if self._names.get(user_id) == name:
+            return
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT username FROM profiles WHERE user_id=? AND data != ''", (user_id,)).fetchone()
+        if row is not None and row[0] != name:
+            self._names[user_id] = name
+
+    def set_status(self, user_id: int, character_uuid: int, dupes: int, username: Optional[str] = None) -> None:
         """``dupes`` 0..6 para guardar, o LOCKED para quitarlo. Solo un cambio real renueva la fecha."""
+        if username and self.remote is not None and normalize_username(username):
+            self._names[user_id] = normalize_username(username)       # viaja con el perfil
         row = self._row(user_id, wait=False)
         owned = codec.unpack(row[0]) if row else {}
         before = dict(owned)
@@ -365,20 +387,29 @@ class ProfileStore:
         now = int(self.clock())
         with closing(self._connect()) as db:
             rows = db.execute(
-                "SELECT user_id, data, updated_at, synced, touched FROM profiles "
+                "SELECT user_id, data, updated_at, synced, touched, username FROM profiles "
                 "WHERE dirty_since > 0 AND (? OR touched <= ? OR dirty_since <= ?)",
                 (1 if force else 0, now - QUIET_SECONDS, now - MAX_WAIT_SECONDS)).fetchall()
         upserts, deletes, same = [], [], []
-        for user_id, data, updated_at, synced, touched in rows:
+        local_names = {}
+        for user_id, data, updated_at, synced, touched, username in rows:
+            local_names[user_id] = username
             if data == (synced or ""):
                 same.append((user_id, data, touched))
             elif data == "":
                 deletes.append((user_id, touched))
             else:
                 upserts.append((user_id, data, updated_at, touched))
-        if not rows:
+        names = dict(self._names)
+        if not rows and not names:
             return 0
-        self.remote.apply([(u, d, t) for u, d, t, _ in upserts], [u for u, _ in deletes])
+        upsert_ids = {u for u, *_ in upserts}
+        send = [(u, d, t, names.get(u) or local_names.get(u)) for u, d, t, _ in upserts]
+        only_names = {u: n for u, n in names.items() if u not in upsert_ids}
+        if names or any(row[3] for row in send):
+            self.remote.apply(send, [u for u, _ in deletes], only_names)
+        else:
+            self.remote.apply([(u, d, t) for u, d, t, _ in upserts], [u for u, _ in deletes])
         with closing(self._connect()) as db, db:
             for user_id, data, _, touched in upserts:
                 db.execute("UPDATE profiles SET synced=?, fetched_at=?, dirty_since=0 "
@@ -389,6 +420,10 @@ class ProfileStore:
             for user_id, data, touched in same:
                 db.execute("UPDATE profiles SET dirty_since=0 WHERE user_id=? AND data=? AND touched=?",
                            (user_id, data, touched))
+            for user_id, name in names.items():
+                db.execute("UPDATE profiles SET username=? WHERE user_id=?", (name, user_id))
+                if self._names.get(user_id) == name:
+                    del self._names[user_id]
         return len(upserts) + len(deletes)
 
     def pending(self) -> int:

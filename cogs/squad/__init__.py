@@ -20,6 +20,18 @@ from .build import ACCENT, DEFAULT_URL, BuilderView, State
 OPEN_ID = "squad_open"
 _CODE_RE = re.compile(r"squadcode=([A-Za-z0-9_-]+)")
 
+# Enlace que abre la Activity con la build ya cargada. Se pone el codigo en ``squadcode`` (lo que lee extract_code y
+# la Activity) y, si es corto, tambien en ``custom_id``: es el unico parametro que Discord documenta para pasar datos
+# a una Activity (la Activity lo lee con sdk.customId). No se documenta un largo maximo, asi que los codigos largos
+# (con nota) solo usan ``squadcode``.
+ACTIVITY_APP_ID = 1412586378168111135
+CUSTOM_ID_MAX = 100
+
+
+def activity_url(app_id: Optional[int], code: str) -> str:
+    url = f"https://discord.com/activities/{app_id or ACTIVITY_APP_ID}?squadcode={code}"
+    return f"{url}&custom_id={code}" if len(code) <= CUSTOM_ID_MAX else url
+
 
 def _texts(components):
     """Todos los textos de un mensaje de Components V2 (recorre contenedores y secciones)."""
@@ -34,7 +46,7 @@ def _texts(components):
 
 
 def extract_code(message) -> Optional[str]:
-    """``squadcode`` del enlace ``[:](<url?squadcode=...>)`` de un mensaje, o None."""
+    """``squadcode`` del enlace (``...?squadcode=...``) de un mensaje, o None. Vale el formato actual y el antiguo."""
     if message is None:
         return None
     for text in (*_texts(getattr(message, "components", None)), getattr(message, "content", "") or ""):
@@ -94,6 +106,7 @@ class Squad(commands.GroupCog, name="squad"):
         return [c for c in roster.items if c["uuid"] in owned]
 
     async def _open(self, interaction: discord.Interaction, count: int, account: Optional[discord.abc.User]):
+        self.store.note_username(interaction.user.id, interaction.user.name)   # para que la Activity pueda buscarte
         if account is not None and account.bot:
             await interaction.response.send_message("Bots don't play the game... yet.", ephemeral=True)
             return
@@ -142,6 +155,7 @@ class Squad(commands.GroupCog, name="squad"):
         await self._open_editor(interaction, squadcode)
 
     async def _open_editor(self, interaction: discord.Interaction, raw: str):
+        self.store.note_username(interaction.user.id, interaction.user.name)   # para que la Activity pueda buscarte
         """Responde al instante ("Reading build...") y luego abre el editor en el mismo mensaje."""
         shown = "".join((raw or "").replace("`", "").split())
         if shown.lower().startswith("squadcode:"):
@@ -179,6 +193,7 @@ class Squad(commands.GroupCog, name="squad"):
     @app_commands.command(name="share", description="Show a build from its squad code.")
     @app_commands.describe(squadcode="The code of the build", private="Reply privately (default: False)")
     async def share(self, interaction: discord.Interaction, squadcode: str, private: bool = False):
+        self.store.note_username(interaction.user.id, interaction.user.name)   # para que la Activity pueda buscarte
         try:
             build = codec.decode(squadcode)
         except codec.CodeError as err:
@@ -209,20 +224,11 @@ class Squad(commands.GroupCog, name="squad"):
             log(f"[SQUAD]: share image failed: {type(err).__name__}: {err}", "squad", level="CRIT", show=False)
 
         # el mensaje lleva el codigo en el enlace del titulo: asi el boton lo lee del propio mensaje
-        channel = interaction.channel
-        url = getattr(channel, "jump_url", None) or DEFAULT_URL
-        view = self._share_view(build, by_uuid, code, url, bool(file))
+        view = self._share_view(build, by_uuid, code, bool(file))
         kwargs = {"file": file} if file else {}
         await interaction.followup.send(view=view, ephemeral=private, allowed_mentions=none, **kwargs)
-        if not private:                                           # ahora que existe, el enlace apunta al mensaje
-            try:
-                message = await interaction.original_response()
-                await interaction.edit_original_response(
-                    view=self._share_view(build, by_uuid, code, message.jump_url, bool(file)))
-            except Exception as err:
-                log(f"[SQUAD]: could not link the share message: {err}", "squad", level="WARN", show=False)
 
-    def _share_view(self, build: codec.Build, by_uuid: Dict[int, dict], code: str, url: str, has_image: bool) -> ui.LayoutView:
+    def _share_view(self, build: codec.Build, by_uuid: Dict[int, dict], code: str, has_image: bool) -> ui.LayoutView:
         box = ui.Container(accent_colour=ACCENT)
         if has_image:
             gallery = ui.MediaGallery()
@@ -236,11 +242,10 @@ class Squad(commands.GroupCog, name="squad"):
             box.add_item(ui.Separator())
             box.add_item(ui.TextDisplay(render.icons(build.slots, by_uuid, big=True)))
             box.add_item(ui.TextDisplay(render.slot_list(build.slots, by_uuid)))
-        # texto discreto + boton; el ":" es un enlace escondido que lleva el codigo
+        # enlace que abre la Activity con la build cargada + boton "Edit" (el codigo se lee del enlace del mensaje)
         button = ui.Button(label="Edit", emoji="✏️", style=discord.ButtonStyle.primary, custom_id=OPEN_ID)
-        box.add_item(ui.Section(
-            ui.TextDisplay(f"-# You can edit this build by tapping here[:](<{url}?squadcode={code}>)"),
-            accessory=button))
+        link = activity_url(getattr(self.bot, "application_id", None), code)
+        box.add_item(ui.Section(ui.TextDisplay(f"-# [Load build through activity](<{link}>)"), accessory=button))
         view = ui.LayoutView(timeout=None)
         view.add_item(box)
         return view
