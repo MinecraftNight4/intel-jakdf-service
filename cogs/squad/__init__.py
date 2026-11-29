@@ -24,12 +24,14 @@ _CODE_RE = re.compile(r"squadcode=([A-Za-z0-9_-]+)")
 # la Activity) y, si es corto, tambien en ``custom_id``: es el unico parametro que Discord documenta para pasar datos
 # a una Activity (la Activity lo lee con sdk.customId). No se documenta un largo maximo, asi que los codigos largos
 # (con nota) solo usan ``squadcode``.
+# La Activity es SIEMPRE esta aplicacion (https://discord.com/activities/1412586378168111135), aunque el enlace lo
+# genere otro bot (p. ej. el experimental): por eso no se usa ``bot.application_id``.
 ACTIVITY_APP_ID = 1412586378168111135
 CUSTOM_ID_MAX = 100
 
 
-def activity_url(app_id: Optional[int], code: str) -> str:
-    url = f"https://discord.com/activities/{app_id or ACTIVITY_APP_ID}?squadcode={code}"
+def activity_url(code: str) -> str:
+    url = f"https://discord.com/activities/{ACTIVITY_APP_ID}?squadcode={code}"
     return f"{url}&custom_id={code}" if len(code) <= CUSTOM_ID_MAX else url
 
 
@@ -244,7 +246,7 @@ class Squad(commands.GroupCog, name="squad"):
             box.add_item(ui.TextDisplay(render.slot_list(build.slots, by_uuid)))
         # enlace que abre la Activity con la build cargada + boton "Edit" (el codigo se lee del enlace del mensaje)
         button = ui.Button(label="Edit", emoji="✏️", style=discord.ButtonStyle.primary, custom_id=OPEN_ID)
-        link = activity_url(getattr(self.bot, "application_id", None), code)
+        link = activity_url(code)
         box.add_item(ui.Section(ui.TextDisplay(f"-# [Load build through activity](<{link}>)"), accessory=button))
         view = ui.LayoutView(timeout=None)
         view.add_item(box)
