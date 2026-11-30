@@ -9,6 +9,7 @@ import re
 import requests
 
 from logger import log
+from .calendar import write_calendar
 from .gacha import build_gacha_metadata
 from .service import build_service_metadata
 
@@ -26,6 +27,10 @@ class KaijuReadNews:
             log(f"DATABASE: [x{len(self.news_storage)} news] SUCCESS!", "news", show=False)
         except Exception as e:
             log(f"DATABASE: [x{len(self.news_storage)} news] FAILURE! | {e}", "news", level="CRIT", show=False)
+            return
+
+        # Calendario de eventos (sys_save/http/date.json), ya con las noticias leídas.
+        write_calendar(self.news_storage)
 
     def tool_for_text(self, element, newsid) -> str:
         try:

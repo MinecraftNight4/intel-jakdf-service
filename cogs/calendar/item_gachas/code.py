@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from discord import File, ui
 
+from web_get.request_news.calendar import clean_gacha_name
 from ..helpers import NEWS_FILE, fetchjson, format_time_view, now_as_unix
 from ..base import add_navigation_buttons
 
@@ -25,20 +26,6 @@ TYPE_LABELS = {
     "STANDARD": "NO-LIMITED",
     "EVENT": "EVENT",
 }
-
-# Orden importa: cada frase se borra sobre el resultado de la anterior.
-_NAME_NOISE = (
-    "PAID-ONLY ★5 ",
-    "PAID-ONLY ",
-    "[LIMITED] ",
-    " PICKUP",
-    " GACHA",
-    " RERUN",
-    " NOW AVAILABLE!",
-    "ANNIVERSARY ",
-    " EVENT",
-)
-
 
 # ============================================================
 # TIEMPO
@@ -108,9 +95,7 @@ def bannerfetch_index(art: dict, now: int) -> List[Dict[str, Any]]:
     }]
 
 def textfetch_clear_name(name: str) -> str:
-    for noise in _NAME_NOISE:
-        name = name.replace(noise, "")
-    return name.strip()
+    return clean_gacha_name(name)
 
 def bannerfetch_list() -> List[Dict[str, Any]]:
     articles = fetchjson(NEWS_FILE, {})

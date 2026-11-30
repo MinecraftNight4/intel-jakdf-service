@@ -1,18 +1,82 @@
 # cogs/calendar/item_events.py
-import re
-from discord import ui
+"""Panel /calendar → EVENTS.
+
+Ya no interpreta las noticias: lee sys_save/http/date.json (lo escribe
+web_get/request_news/calendar.py justo después de leer las noticias).
+"""
 from collections import defaultdict
+from discord import ui
+from web_get.request_news import calendar as cal
 from .helpers import (
     fetchjson, now_as_unix, format_time_view, format_text_view,
     generate_as_unix_day, event_get_unimaterial, NEWS_FILE
 )
 from .base import add_navigation_buttons
 
-def cleartext(text: str) -> str:
-    patterns = [r"\[UPDATED\]\s*", r"\s*NOW AVAILABLE!", r"TRAINING:\s*"]
-    for pattern in patterns:
-        text = re.sub(pattern, "", text, flags=re.IGNORECASE)
-    return text
+DATE_FILE = cal.DATE_FILE
+
+
+def _event_text(ev: dict, relative: bool, now: int, free_permits_reset: int, news: dict) -> str:
+    kind = ev.get("article_type", cal.EVENT_OTHER)
+    name = ev.get("article_name") or ""
+    expire = ev.get("expire_date", -1)
+    extra = [int(x) for x in (ev.get("extra_date") or [])]
+    at = "at " if not relative else ""
+    on = "on " if not relative else ""
+
+    if kind == cal.EVENT_RAID_DEAD:
+        rewards = (extra[0] if extra else expire) + 172800
+        return (f"  - 🗡️ `🠟 [DEATH] {name} 🠟` \n"
+                f"    - [`🎁` Rank Rewards] should be sent {at}{format_time_view(rewards, relative, 'd')}")
+
+    if kind == cal.EVENT_RAID_ALIVE:
+        return (f"  - 🗡️ `🠟 [ALIVE] {name} 🠟` \n"
+                f"    - [`🎫` Free Permits] resets {at}{format_time_view(free_permits_reset, relative, 'f')}")
+
+    if kind == cal.EVENT_KAIJU_RUSH:
+        unlocks = sorted(extra)
+        path = []
+        number = 1
+        for ts in unlocks:
+            if ts == max(unlocks):
+                continue
+            if ts > now:
+                path.append(f"`{number}: ❌` {format_time_view(ts, relative, 'd')}")
+            else:
+                path.append(f"`{number}: ☑️`")
+            number += 1
+        return f"  - 🗺️ `🠟 {name} 🠟` \n    - [`🔓` Unlocks: {', '.join(path)}]"
+
+    if kind == cal.EVENT_DEFENSE_FRONTLINE:
+        return f"  - 🪖 `{name}`"
+
+    if kind in (cal.EVENT_TOTAL_WAR, cal.EVENT_SPECIAL):
+        play_end = extra[0] if extra else expire
+        state = format_text_view(
+            play_end,
+            f"[🎮 The event won't be playable {on}{format_time_view(play_end, relative, 'd')}]",
+            "[🚧 Claim your pending rewards!]",
+        )
+        return f"  - 📖 `🠟 {name} 🠟` \n      - {state}"
+
+    if kind == cal.EVENT_MOP_UP:
+        material = event_get_unimaterial(news.get(ev.get("article_uuid"), {}))
+        return f"  - 🧟 `🠟 {name} 🠟` \n      - [🧵 Unipart(s): {material}]"
+
+    if kind == cal.EVENT_BATTLE_AREA_LIMITED:
+        return f"  - 🛡️ `{name}`"
+
+    if kind in (cal.EVENT_MAIN_STORY, cal.EVENT_LARGE_CONQUEST):
+        return f"  - 📖 `{name}`"
+
+    if kind == cal.EVENT_TRAINING:
+        return f"  - ⚒️ `{name}`"
+
+    if kind == cal.EVENT_SWARM_DISASTER:
+        return f"  - ⛈️ `{name}`"
+
+    return f"  - 📦 `{name}`"
+
 
 def panelbuilder_events(relative: bool = False) -> ui.LayoutView:
     #===================#
@@ -20,142 +84,47 @@ def panelbuilder_events(relative: bool = False) -> ui.LayoutView:
     #===================#
     data_layout = ui.LayoutView()
     data_buider = ui.Container(accent_colour=0x43a047)
-    data_temp_news = fetchjson(NEWS_FILE, {})
-    data_temp_list: dict[int, list[str]] = defaultdict(list)
-    data_temp_time = now_as_unix()
-    data_temp_1600 = generate_as_unix_day(16)
-    
+    date = fetchjson(DATE_FILE, {})
+    events = date.get("calendar") or []
+    order = date.get("sorting") or list(range(len(events)))
+    news = fetchjson(NEWS_FILE, {}) if any(
+        e.get("article_type") == cal.EVENT_MOP_UP for e in events) else {}
+    now = now_as_unix()
+    free_permits_reset = generate_as_unix_day(16)
+
     #====================#
     #   CALENDAR BUILDER #
     #====================#
-    for art in data_temp_news.values():
-        # === ARTICLE FILTER ===
-        if (art.get("article_type") or "").lower() != "event":
+    # Mismo orden que "sorting" (lo que termina antes, primero), agrupado por fecha de salida.
+    groups: dict[int, list[str]] = defaultdict(list)
+    group_order: list[int] = []
+    for index in order:
+        if not isinstance(index, int) or not 0 <= index < len(events):
             continue
-        if len(art.get("article_unix") or []) == 0:
-            continue
-        if max(art.get("article_unix") or []) <= data_temp_time:
-            continue
-        
-        # === ARTICLE STORAGE ===
-        candidate_unix = (art.get("article_unix") or [])
-        candidate_name = (art.get("article_name") or "").upper()
-        hv_1 = candidate_unix[0]
-        hv_2 = candidate_unix[1] if len(candidate_unix) > 1 else max(candidate_unix)
-        hv_3 = candidate_unix[2] if len(candidate_unix) > 2 else max(candidate_unix)
-        
-        # === EVENT TRANSCRIPTION ===
-        if "RAID BATTLE" in candidate_name:
-            if candidate_name.startswith("[UPDATED] "):
-                candidate_name = cleartext(candidate_name)
-                info_unix = max(candidate_unix)
-                info_text = f"  - 🗡️ `🠟 [DEATH] {candidate_name} 🠟` \n    - [`🎁` Rank Rewards] should be sent {'at ' if not relative else ''}{format_time_view((hv_1 + 172800), relative, 'd')}"
-                
-            else:
-                candidate_name = cleartext(candidate_name)
-                info_unix = max(candidate_unix)
-                info_text = f"  - 🗡️ `🠟 [ALIVE] {candidate_name} 🠟` \n    - [`🎫` Free Permits] resets {'at ' if not relative else ''}{format_time_view(data_temp_1600, relative, 'f')}"
-                
-                
-        elif "KAIJU RUSH" in candidate_name:
-            kr_unix = sorted(candidate_unix)
-            kr_path = []
-            kr_uuid = 1
-            
-            for ts in kr_unix:
-                if max(candidate_unix) == ts:
-                    continue
-                elif ts > data_temp_time:
-                    kr_path.append(f"`{kr_uuid}: ❌` {format_time_view(ts, relative, 'd')}")
-                    kr_uuid += 1
-                else:
-                    kr_path.append(f"`{kr_uuid}: ☑️`")
-                    kr_uuid += 1
-            kr_path = ", ".join(kr_path)
-            info_unix = hv_2
-            candidate_name = cleartext(candidate_name)
-            info_text = f"  - 🗺️ `🠟 {candidate_name} 🠟` \n    - [`🔓` Unlocks: {kr_path}]"
-        
+        ev = events[index]
+        expire = ev.get("expire_date", -1)
+        if expire not in groups:
+            group_order.append(expire)
+        groups[expire].append(_event_text(ev, relative, now, free_permits_reset, news))
 
-        elif "DEFENSE FRONTLINE" in candidate_name:
-            candidate_name = cleartext(candidate_name)
-            info_unix = hv_2
-            info_text = f"  - 🪖 `{candidate_name}`"
-        
-        
-        elif "TOTAL WAR" in candidate_name:
-            candidate_name = cleartext(candidate_name)
-            info_unix = hv_3
-            info_text = format_text_view(hv_2, f"[🎮 The event won't be playable {'on ' if not relative else ''}{format_time_view(hv_2, relative, 'd')}]", f"[🚧 Claim your pending rewards!]")
-            info_text = f"  - 📖 `🠟 {candidate_name} 🠟` \n      - {info_text}"
-            
-
-        elif "MINI SPECIAL EVENT" in candidate_name or "SPECIAL EVENT" in candidate_name:
-            candidate_name = cleartext(candidate_name)
-            info_unix = hv_3
-            info_text = format_text_view(hv_2, f"[🎮 The event won't be playable {'on ' if not relative else ''}{format_time_view(hv_2, relative, 'd')}]", f"[🚧 Claim your pending rewards!]")
-            info_text = f"  - 📖 `🠟 {candidate_name} 🠟` \n      - {info_text}"
-        
-        
-        elif "MOP-UP" in candidate_name:
-            candidate_name = cleartext(candidate_name)
-            info_unix = hv_1
-            info_text = f"  - 🧟 `🠟 {candidate_name} 🠟` \n      - [🧵 Unipart(s): {event_get_unimaterial(art)}]"
-        
-            
-        elif "BATTLE AREA (LIMITED)" in candidate_name:
-            candidate_name = cleartext(candidate_name)
-            info_unix = hv_2
-            info_text = f"  - 🛡️ `{candidate_name}`"
-        
-        
-        elif "MAIN STORY" in candidate_name:
-            candidate_name = cleartext(candidate_name)
-            info_unix = hv_2
-            info_text = f"  - 📖 `{candidate_name}`"
-            
-            
-        elif "TRAINING:" in candidate_name:
-            candidate_name = cleartext(candidate_name)
-            info_unix = hv_2
-            info_text = f"  - ⚒️ `{candidate_name}`"
-            
-            
-        elif "LARGE CONQUEST:" in candidate_name:
-            info_unix = hv_2
-            candidate_name = cleartext(candidate_name)
-            info_text = f"  - 📖 `{candidate_name}`"    
-        
-        elif "DIMENSIONAL SWARM DISASTER" in candidate_name:
-            candidate_name = cleartext(candidate_name)
-            info_unix = max(candidate_unix)
-            info_text = f"  - ⛈️ `{candidate_name}`"
-        
-        else:
-            candidate_name = cleartext(candidate_name)
-            info_unix = max(candidate_unix)
-            info_text = f"  - 📦 `{candidate_name}`"
-    
-    
-        data_temp_list[info_unix].append(info_text)
-    data_temp_sort = sorted(data_temp_list.keys(), reverse=True)
-    
     #=================#
     #   EMBED BUIDER  #
     #=================#
     data_buider.add_item(ui.TextDisplay("## __ACTIVE EVENTS IN-GAME:__"))
     data_buider.add_item(ui.Separator())
-    
-    if not data_temp_sort:
+
+    if not group_order:
         data_buider.add_item(ui.TextDisplay("## __WELP... THIS IS EMPTY... `≡(▔﹏▔)≡`__"))
     else:
-        text_display_all = []
-        for ts in data_temp_sort:
-            display_of_date = f"- **__Departing {'on ' if not relative else ''}{format_time_view(ts, relative, 'f')}:__**"
-            display_of_data = "\n".join(data_temp_list[ts])
-            text_display_all.append(f"{display_of_date}\n{display_of_data}")
-        data_buider.add_item(ui.TextDisplay( "\n\n".join(text_display_all)) )
-    
+        blocks = []
+        for expire in group_order:
+            if expire == -1:
+                header = "- **__Departure date unknown:__**"
+            else:
+                header = f"- **__Departing {'on ' if not relative else ''}{format_time_view(expire, relative, 'f')}:__**"
+            blocks.append(f"{header}\n" + "\n".join(groups[expire]))
+        data_buider.add_item(ui.TextDisplay("\n\n".join(blocks)))
+
     data_buider.add_item(ui.Separator())
     add_navigation_buttons(data_buider, current="events", relative=relative)
     data_layout.add_item(data_buider)

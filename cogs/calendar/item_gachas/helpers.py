@@ -15,7 +15,6 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 import typst
 
-from ...element import color_for_text
 from ..helpers import now_as_unix
 from .code import GACHA_IMAGE_PATH, TYPE_LABELS, timesystem_countdown
 
@@ -57,8 +56,7 @@ def _char(raw: str) -> Dict[str, Any]:
     match = re.match(r"^(\[[^\]]+\])\s*(.*)$", (raw or "").strip())
     prefix = match.group(1).strip() if match else None
     name = (match.group(2).strip() if match else (raw or "").strip()) or prefix or ""
-    return {"prefix": prefix, "name": name,
-            "color": color_for_text(prefix or "", name, _color_from_key(prefix or name))}
+    return {"prefix": prefix, "name": name, "color": _color_from_key(prefix or name)}
 
 
 def _timers(banner: Dict[str, Any], now: int) -> List[Dict[str, Any]]:

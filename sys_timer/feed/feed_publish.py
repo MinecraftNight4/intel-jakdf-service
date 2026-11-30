@@ -16,6 +16,9 @@ Se ejecuta al final de cada ciclo de feeds (ver __base.run_all_feeds) y hace:
        item_posted y item_expire (unix; 0 = no caduca). Es el formato que lee /api/news de la Activity.
     4. Sube el archivo al repo SOLO si cambió algo real (checksum sin imagen).
 
+5. Además respalda el calendario: sys_save/2git/date.json → date.json del mismo repo
+   ({"last_checksum_sent", "calendar": {"gacha": [...], "event": [...]}}); también solo si cambió.
+
 Nada de esto debe romper los feeds: cualquier error se registra y se sigue.
 
 .env:
@@ -36,6 +39,8 @@ from typing import Any, Dict, List, Optional
 import requests
 from logger import log
 
+from web_get.request_news.calendar import clean_gacha_name
+
 from .__feed import as_int, load_json, save_json
 
 # -------------------------------------------------
@@ -45,6 +50,9 @@ NEWS_FILE = "sys_save/http/news.json"
 XCOM_FILE = "sys_save/http/xcom.json"
 LAST_FILE = "sys_save/2git/last.json"
 REMOTE_NAME = "last.json"
+DATE_FILE = "sys_save/http/date.json"          # lo escribe web_get/request_news/calendar.py
+DATE_2GIT_FILE = "sys_save/2git/date.json"
+REMOTE_DATE_NAME = "date.json"
 
 TWEET_ACCOUNT = "kj8_thegame_en"
 NEWS_LINK = "https://info.kj8-thegame.com/news/{uuid}?language=en"
@@ -119,31 +127,17 @@ def schedule_for(article: dict) -> Dict[str, Optional[int]]:
 # -------------------------------------------------
 # ENTRADAS
 # -------------------------------------------------
-def _status_end_from_text(article: dict) -> Optional[int]:
-    """Misma lectura que cogs/calendar/item_status: fin del rango ``<t:a> - <t:b>`` o la hora única del "data update"."""
-    text = "".join(str(x) for x in (article.get("article_item") or [])).lower()
-    unix = [u for u in (as_int(x) for x in (article.get("article_unix") or [])) if 1_500_000_000 <= u <= 4_100_000_000]
-    for i, ts in enumerate(unix):
-        if i + 1 < len(unix):
-            nxt = unix[i + 1]
-            if f"<t:{ts}> - <t:{nxt}>" in text or f"<t:{ts}> 〜 <t:{nxt}>" in text:
-                return nxt
-        if f"a data update is scheduled for the following time:\n<t:{ts}>" in text:
-            return ts
-    return None
-
-
 def _status_expire(article: dict) -> Optional[int]:
     """
     Cuándo caduca un MANTENIMIENTO / ACTUALIZACIÓN: ``time_back`` (vuelve el servicio) y, si no existe, ``time_post``
-    (la hora única, p. ej. "DATA UPDATE"). Si la noticia no trae esos campos se deducen del texto con las mismas
-    reglas que el calendario (fin del rango, o la hora única).
+    (la hora única de un "DATA UPDATE"). Los dos salen de web_get/request_news/service.py; si la noticia no los trae
+    (p. ej. ya terminó) no caduca por texto: antes se releían rangos de fechas cualquiera y salían datos erróneos.
     """
     for key in ("time_back", "time_post"):
         ts = as_int(article.get(key))
         if ts > 0:
             return ts
-    return _status_end_from_text(article)
+    return None
 
 
 def _news_entry(article: dict) -> dict:
@@ -342,19 +336,19 @@ def checksum(news_list: Dict[str, Optional[dict]]) -> str:
 # -------------------------------------------------
 # GITHUB (API de Contents: no requiere git instalado)
 # -------------------------------------------------
-def _target():
+def _target(remote_name: str = REMOTE_NAME):
     folder = _env("git_news_folder").strip("/")
     token = _env("git_news_token")
     parts = [p for p in folder.split("/") if p]
     if len(parts) < 2 or not token:
         return None
     repo = "/".join(parts[:2])
-    path = "/".join(parts[2:] + [REMOTE_NAME])
+    path = "/".join(parts[2:] + [remote_name])
     return repo, path, token, _env("git_news_branch") or None
 
 
-def upload(text: str) -> bool:
-    target = _target()
+def upload(text: str, remote_name: str = REMOTE_NAME, message: str = "Update latest game news") -> bool:
+    target = _target(remote_name)
     if target is None:
         log("[PUBLISH]: git_news_folder / git_news_token not set; upload skipped.", "feed", show=False)
         return False
@@ -379,7 +373,7 @@ def upload(text: str) -> bool:
                 log(f"[PUBLISH]: GitHub GET failed [{got.status_code}]", "feed", level="CRIT", show=False)
                 return False
 
-            body: Dict[str, Any] = {"message": "Update latest game news", "content": content}
+            body: Dict[str, Any] = {"message": message, "content": content}
             if sha:
                 body["sha"] = sha
             if branch:
@@ -428,8 +422,76 @@ def publish_sync(now: Optional[int] = None) -> str:
     return "uploaded" if ok else ("saved" if _target() is None else "failed")
 
 
+# -------------------------------------------------
+# RESPALDO DEL CALENDARIO (sys_save/2git/date.json)
+# -------------------------------------------------
+def build_date_backup(news: dict, date: dict, now: int) -> Dict[str, Any]:
+    """{"gacha": [...gachas vigentes], "event": [...copia de date.json → calendar]}"""
+    gacha: List[dict] = []
+    for art in news.values():
+        if (art.get("article_type") or "").lower() != "gacha":
+            continue
+        meta = art.get("metadata")
+        if not isinstance(meta, dict):
+            continue
+        banner_end = as_int(meta.get("banner"))
+        event_end = as_int(meta.get("event"))
+        store_end = as_int(meta.get("store"))
+        if max(banner_end, event_end, store_end) <= now:
+            continue                                    # ya no está vigente
+        gacha.append({
+            "read_uuid": str(art.get("article_uuid") or ""),
+            "read_name": clean_gacha_name(str(art.get("article_name") or "").upper()),
+            "list_unit": [str(u) for u in (meta.get("unit") or [])],
+            "list_gear": [str(g) for g in (meta.get("gear") or [])],
+            "banner_end": banner_end,
+            "event_end": event_end,
+            "store_end": store_end,
+        })
+    gacha.sort(key=lambda g: g["read_uuid"])
+    events = date.get("calendar") if isinstance(date.get("calendar"), list) else []
+    return {"gacha": gacha, "event": events}
+
+
+def calendar_checksum(calendar: Dict[str, Any]) -> str:
+    raw = json.dumps(calendar, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def publish_date_sync(now: Optional[int] = None) -> str:
+    """Igual que publish_sync, pero para el calendario. 'unchanged', 'uploaded', 'saved' o 'failed'."""
+    now = int(now if now is not None else time.time())
+    news = load_json(NEWS_FILE, {})
+    date = load_json(DATE_FILE, {})
+    if not news or not date:
+        return "unchanged"
+
+    calendar = build_date_backup(news, date, now)
+    new_sum = calendar_checksum(calendar)
+    previous = load_json(DATE_2GIT_FILE, {})
+    sent_sum = previous.get("last_checksum_sent")
+    if new_sum == sent_sum:
+        return "unchanged"
+
+    ok = upload(
+        json.dumps({"last_checksum_sent": new_sum, "calendar": calendar}, ensure_ascii=False, separators=(",", ":")),
+        REMOTE_DATE_NAME,
+        "Update calendar",
+    )
+    # Sin subida (o sin token) queda lo nuevo pero con el checksum anterior: se reintenta en el próximo ciclo.
+    local = {"last_checksum_sent": new_sum if ok else sent_sum, "calendar": calendar}
+    if local != previous:
+        save_json(DATE_2GIT_FILE, local)
+    return "uploaded" if ok else ("saved" if _target(REMOTE_DATE_NAME) is None else "failed")
+
+
 async def publish_latest() -> str:
     loop = asyncio.get_running_loop()
     result = await loop.run_in_executor(None, publish_sync)
     log(f"[PUBLISH]: {result}", "feed", show=False)
+    try:
+        date_result = await loop.run_in_executor(None, publish_date_sync)
+        log(f"[PUBLISH - DATE]: {date_result}", "feed", show=False)
+    except Exception as e:
+        log(f"[PUBLISH - DATE]: {type(e).__name__}: {e}", "feed", level="CRIT", show=False)
     return result
