@@ -107,19 +107,21 @@ def last_listed_unix(listed) -> int:
 
 def sync_roadmap_ends(xcom: dict, rmap: dict) -> int:
     """
-    Deja ``ends_at`` de cada roadmap ya transcrito igual al último unix de su
-    transcripción. También corrige los datos erróneos que dejaba la versión
-    anterior (se guardaba la hora a la que se leyó, no la del último evento).
+    ``ends_at`` = último unix listado, guardado en rmap.json (fuente de lectura)
+    y en xcom.json (marca de "ya transcrito"). También corrige los datos
+    erróneos de la versión anterior (se guardaba la hora de lectura).
     Devuelve cuántas entradas se corrigieron.
     """
     fixed = 0
+    for rmap_entry in rmap.values():
+        end = last_listed_unix(rmap_entry.get("listed"))
+        if end > 0 and rmap_entry.get("ends_at") != end:
+            rmap_entry["ends_at"] = end
+            fixed += 1
     for account_data in xcom.values():
         for post_id, entry in (account_data.get("roadmap") or {}).items():
-            rmap_entry = rmap.get(str(post_id))
-            if not rmap_entry:
-                continue
-            end = last_listed_unix(rmap_entry.get("listed"))
-            if end > 0 and entry.get("ends_at") != end:
+            end = (rmap.get(str(post_id)) or {}).get("ends_at")
+            if end and entry.get("ends_at") != end:
                 entry["ends_at"] = end
                 fixed += 1
     return fixed
@@ -153,7 +155,7 @@ def cleanup_expired_roadmaps(xcom: dict, rmap: dict) -> tuple[dict, dict]:
             if not listed:
                 continue
 
-            max_ts = max(item.get("timestamp", 0) for item in listed)
+            max_ts = rmap_entry.get("ends_at") or last_listed_unix(listed)
             still_listed = post_id in status
 
             if max_ts < now:
@@ -291,10 +293,11 @@ def process_roadmaps():
                     "display": preview,
                     "source": source,
                     "account": account,
-                    "processed_at": int(time.time())
+                    "processed_at": int(time.time()),
+                    "ends_at": last_listed_unix(events),     # último unix listado
                 }
 
-                entry["ends_at"] = last_listed_unix(events)
+                entry["ends_at"] = rmap[post_id]["ends_at"]
                 processed += 1
                 log(f"    - [EVENTS: {len(events)}]", "rmap", show=False)
 

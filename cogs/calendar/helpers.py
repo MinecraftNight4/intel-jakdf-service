@@ -104,7 +104,10 @@ def event_get_unimaterial(art: dict) -> str:
 
 
 def _roadmap_end(rmap_entry: dict, xcom_entry: Optional[dict]) -> Optional[int]:
-    """Último unix listado de un roadmap (None si todavía no se transcribió)."""
+    """``ends_at`` del roadmap (rmap.json); si falta, el mayor unix listado, y como último recurso el de xcom.json."""
+    ends = (rmap_entry or {}).get("ends_at")
+    if ends:
+        return int(ends)
     stamps = []
     for item in (rmap_entry or {}).get("listed") or []:
         try:
@@ -119,10 +122,11 @@ def _roadmap_end(rmap_entry: dict, xcom_entry: Optional[dict]) -> Optional[int]:
 
 def current_roadmap() -> Optional[dict]:
     """
-    El roadmap vigente: el MÁS NUEVO (por fecha del post) que todavía no haya
-    terminado. Devuelve {"id", "preview", "format"} o None si no hay ninguno.
-    Antes se elegía el último leído por la IA, y con dos roadmaps procesados
-    seguidos salía el viejo.
+    El roadmap vigente: de los que todavía no terminaron, el que TERMINA ANTES
+    (``ends_at`` más bajo). Así el calendario actual se mantiene hasta que
+    acaba y recién entonces pasa al siguiente. Los que aún no se transcribieron
+    (sin ``ends_at``) solo se usan si no hay ninguno transcrito.
+    Devuelve {"id", "preview", "format"} o None si no hay ninguno.
     """
     now = now_as_unix()
     xcom = fetchjson(XCOM_FILE, {})
@@ -145,8 +149,9 @@ def current_roadmap() -> Optional[dict]:
         if not preview:
             continue
         posted = int(entry.get("post_at") or 0)
-        order = (posted, int(rid) if rid.isdigit() else 0)
-        if best_key is None or order > best_key:
+        # Menor ends_at primero; sin transcribir al final; a igualdad, el más nuevo.
+        order = (end is None, end or 0, -posted, -(int(rid) if rid.isdigit() else 0))
+        if best_key is None or order < best_key:
             best_key = order
             best = {"id": rid, "preview": preview, "format": done.get("format") or {}}
     return best
