@@ -81,6 +81,29 @@ class KaijuReadXCom:
         return None
 
     # --------------------------------------------------
+    # Mejor imagen del post (la de mayor resolucion) -> para el roadmap
+    # --------------------------------------------------
+    def get_best_image(self, post: dict) -> str | None:
+        media = (post.get("media") or {}).get("all") or []
+        best_url = None
+        best_area = -1
+
+        for item in media:
+            if not isinstance(item, dict):
+                continue
+            if (item.get("type") or "").lower() not in ("photo", "image"):
+                continue
+            url = item.get("url")
+            if not url:
+                continue
+            area = (item.get("width") or 0) * (item.get("height") or 0)
+            if area >= best_area:
+                best_area = area
+                best_url = url
+
+        return best_url
+
+    # --------------------------------------------------
     # Procesar un post
     # --------------------------------------------------
     def process_post(self, account: str, post: dict) -> None:
@@ -154,7 +177,11 @@ class KaijuReadXCom:
             results = data.get("results") or []
             for post in results:
                 if post.get("type") == "status":
-                    self.process_post(account.lower(), post)
+                    try:
+                        self.process_post(account.lower(), post)
+                    except Exception as e:
+                        # un post raro no debe tirar abajo el resto del scan
+                        log(f"[ACCOUNT @{account.upper()}]: [POST {post.get('id')}] {e!r}", "xcom", level="WARN", show=False)
 
             log(f"[ACCOUNT @{account.upper()}]: [SUCCESS] {len(results)} posts", "xcom", show=False)
             return True

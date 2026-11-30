@@ -43,7 +43,7 @@ from .__feed import as_int, load_json, save_json
 # -------------------------------------------------
 NEWS_FILE = "sys_save/http/news.json"
 XCOM_FILE = "sys_save/http/xcom.json"
-LAST_FILE = "sys_save/last.json"
+LAST_FILE = "sys_save/2git/last.json"
 REMOTE_NAME = "last.json"
 
 TWEET_ACCOUNT = "kj8_thegame_en"
