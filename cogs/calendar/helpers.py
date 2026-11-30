@@ -103,33 +103,73 @@ def event_get_unimaterial(art: dict) -> str:
 
 
 
-def calendar_unix_list(limit: int = 3) -> List[Tuple[int, str]]:
+def _roadmap_end(rmap_entry: dict, xcom_entry: Optional[dict]) -> Optional[int]:
+    """Último unix listado de un roadmap (None si todavía no se transcribió)."""
+    stamps = []
+    for item in (rmap_entry or {}).get("listed") or []:
+        try:
+            stamps.append(int(item.get("timestamp") or 0))
+        except (TypeError, ValueError, AttributeError):
+            continue
+    if stamps:
+        return max(stamps)
+    ends = (xcom_entry or {}).get("ends_at")
+    return int(ends) if ends else None
+
+
+def current_roadmap() -> Optional[dict]:
+    """
+    El roadmap vigente: el MÁS NUEVO (por fecha del post) que todavía no haya
+    terminado. Devuelve {"id", "preview", "format"} o None si no hay ninguno.
+    Antes se elegía el último leído por la IA, y con dos roadmaps procesados
+    seguidos salía el viejo.
+    """
+    now = now_as_unix()
+    xcom = fetchjson(XCOM_FILE, {})
     rmap = fetchjson(RMAP_FILE, {})
+
+    posts: Dict[str, dict] = {}
+    for account in xcom.values():
+        for rid, entry in (account.get("roadmap") or {}).items():
+            posts[str(rid)] = entry
+    for rid in rmap:
+        posts.setdefault(str(rid), {})
+
+    best_key, best = None, None
+    for rid, entry in posts.items():
+        done = rmap.get(rid) or {}
+        end = _roadmap_end(done, entry)
+        if end is not None and end <= now:
+            continue                                    # ya terminó
+        preview = done.get("display") or entry.get("preview")
+        if not preview:
+            continue
+        posted = int(entry.get("post_at") or 0)
+        order = (posted, int(rid) if rid.isdigit() else 0)
+        if best_key is None or order > best_key:
+            best_key = order
+            best = {"id": rid, "preview": preview, "format": done.get("format") or {}}
+    return best
+
+
+def calendar_unix_list(limit: int = 3) -> List[Tuple[int, str]]:
+    roadmap = current_roadmap()
+    if not roadmap:
+        return []
     candidates = []
-    for data in rmap.values():
-        formats = data.get("format", {})
-        for ts_str, text in formats.items():
-            try:
-                ts = int(ts_str)
-                if ts > now_as_unix():
-                    candidates.append((ts, text))
-            except ValueError:
-                continue
+    for ts_str, text in roadmap["format"].items():
+        try:
+            ts = int(ts_str)
+        except ValueError:
+            continue
+        if ts > now_as_unix():
+            candidates.append((ts, text))
     candidates.sort(key=lambda x: x[0])
     return candidates[:limit]
 
 def calendar_rmap_view() -> Optional[str]:
-    rmap = fetchjson(RMAP_FILE, {})
-    if rmap:
-        best_id = max(rmap.keys(), key=lambda k: rmap[k].get("processed_at", 0))
-        return rmap[best_id].get("display")
-    xcom = fetchjson(XCOM_FILE, {})
-    for account in xcom.values():
-        roadmaps = account.get("roadmap", {})
-        if roadmaps:
-            best = max(roadmaps.values(), key=lambda r: r.get("post_at", 0))
-            return best.get("preview")
-    return None
+    roadmap = current_roadmap()
+    return roadmap["preview"] if roadmap else None
 
 
 

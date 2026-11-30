@@ -92,6 +92,40 @@ def build_format(listed: list) -> dict:
 
 
 # ============================================================
+# ends_at = ÚLTIMO unix listado en ese calendario
+# ============================================================
+def last_listed_unix(listed) -> int:
+    """Mayor ``timestamp`` de los eventos transcritos (0 si no hay ninguno)."""
+    best = 0
+    for item in listed or []:
+        try:
+            best = max(best, int(item.get("timestamp") or 0))
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return best
+
+
+def sync_roadmap_ends(xcom: dict, rmap: dict) -> int:
+    """
+    Deja ``ends_at`` de cada roadmap ya transcrito igual al último unix de su
+    transcripción. También corrige los datos erróneos que dejaba la versión
+    anterior (se guardaba la hora a la que se leyó, no la del último evento).
+    Devuelve cuántas entradas se corrigieron.
+    """
+    fixed = 0
+    for account_data in xcom.values():
+        for post_id, entry in (account_data.get("roadmap") or {}).items():
+            rmap_entry = rmap.get(str(post_id))
+            if not rmap_entry:
+                continue
+            end = last_listed_unix(rmap_entry.get("listed"))
+            if end > 0 and entry.get("ends_at") != end:
+                entry["ends_at"] = end
+                fixed += 1
+    return fixed
+
+
+# ============================================================
 # EXPIRED ROADMAPS CLEAN-UP
 # ============================================================
 def cleanup_expired_roadmaps(xcom: dict, rmap: dict) -> tuple[dict, dict]:
@@ -206,6 +240,11 @@ def process_roadmaps():
         log(f"DATABASE: THE DATABASE IS EMPTY!", "rmap", level="WARN", show=False)
         return
 
+    # 0. ends_at = último unix listado (también repara lo que escribía la versión anterior)
+    fixed = sync_roadmap_ends(xcom, rmap)
+    if fixed:
+        log(f"ROADMAP ends_at: [FIXED: {fixed}]", "rmap", level="WARN", show=False)
+
     # 1. Primero limpiamos los que ya expiraron
     xcom, rmap = cleanup_expired_roadmaps(xcom, rmap)
 
@@ -255,7 +294,7 @@ def process_roadmaps():
                     "processed_at": int(time.time())
                 }
 
-                entry["ends_at"] = int(time.time())
+                entry["ends_at"] = last_listed_unix(events)
                 processed += 1
                 log(f"    - [EVENTS: {len(events)}]", "rmap", show=False)
 
