@@ -444,6 +444,7 @@ def build_date_backup(news: dict, date: dict, now: int) -> Dict[str, Any]:
             "read_name": clean_gacha_name(str(art.get("article_name") or "").upper()),
             "list_unit": [str(u) for u in (meta.get("unit") or [])],
             "list_gear": [str(g) for g in (meta.get("gear") or [])],
+            "banner_start": as_int(meta.get("banner_start")),
             "banner_end": banner_end,
             "event_end": event_end,
             "store_end": store_end,

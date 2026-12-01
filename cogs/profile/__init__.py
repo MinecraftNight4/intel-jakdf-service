@@ -1,5 +1,5 @@
 # cogs/profile/__init__.py
-"""/profile display [user] [private]  ·  /profile edit"""
+"""/profile [member] [private]"""
 import asyncio
 import time
 from typing import Dict, List, Optional
@@ -10,13 +10,19 @@ from discord.ext import commands, tasks
 from logger import log
 
 from cogs.calendar.helpers import PUBLIC_COOLDOWN
-from .bulk import BulkView
 from .format import stars
 from .store import INACTIVE_DAYS, ProfileStore, ProfileUnavailable
 from .remote import RemoteError
 
 PER_PAGE = 20
 ACCENT = 0x43D7D7
+ACTIVITY_APP_ID = 1412586378168111135
+
+
+def activity_profile_url(user_id: int) -> str:
+    """Abre la Activity directamente en PROFILE del usuario indicado (``referrer_id``)."""
+    return f"https://discord.com/activities/{ACTIVITY_APP_ID}?referrer_id={user_id}"
+
 async def reply(interaction: discord.Interaction, **kwargs):
     """Responde, o continua con un followup si ya se hizo defer (Discord solo da 3 s para la 1.ª respuesta)."""
     if interaction.response.is_done():
@@ -49,6 +55,7 @@ class ProfileView(ui.LayoutView):
         )
         if updated_at:
             head += f"\n\n-# 🗑️ Profiles are removed after 1 year of inactivity.\n-#  `⤷` ⌛ Scheduled for removed <t:{updated_at + 31536000 }:R>."
+        self.entries = entries = sorted(entries, key=lambda e: (e[0]["full_name"].lower(), e[0]["prev_name"].lower()))
         chunk = entries[self.page * PER_PAGE:(self.page + 1) * PER_PAGE]
         body = "\n".join(_line(c["icon"], c["name"], d) for c, d in chunk) or "*No characters claimed yet. Use `/profile edit`.*"
 
@@ -67,12 +74,18 @@ class ProfileView(ui.LayoutView):
             row.add_item(ui.Button(label=f"{self.page + 1}/{pages}", style=discord.ButtonStyle.primary, disabled=True))
             row.add_item(nxt)
             box.add_item(row)
+        # Activity: tu propio perfil -> EDIT MY PROFILE; el de otra persona -> VIEW PROFILE (mismo enlace en ambos)
+        box.add_item(ui.Separator())
+        link = ui.ActionRow()
+        label = "EDIT MY PROFILE" if target.id == owner_id else "VIEW PROFILE"
+        link.add_item(ui.Button(label=label, style=discord.ButtonStyle.link, url=activity_profile_url(target.id)))
+        box.add_item(link)
         self.add_item(box)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.owner_id:
             return True
-        await interaction.response.send_message("Run `/profile display` yourself to browse a profile.", ephemeral=True)
+        await interaction.response.send_message("Run `/profile` yourself to browse a profile.", ephemeral=True)
         return False
 
     async def _go(self, interaction: discord.Interaction, step: int):
@@ -80,12 +93,11 @@ class ProfileView(ui.LayoutView):
         await interaction.response.edit_message(view=view)
 
 
-class Profile(commands.GroupCog, name="profile"):
+class Profile(commands.Cog, name="Profile"):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.store = ProfileStore()
         self._public_cooldowns: Dict[int, float] = {}
-        super().__init__()
 
     async def cog_load(self):
         asyncio.create_task(asyncio.to_thread(self.store.warm))
@@ -127,10 +139,10 @@ class Profile(commands.GroupCog, name="profile"):
         if removed:
             log(f"[PROFILE]: {removed} inactive profile(s) deleted", "profile", show=False)
 
-    # ---------------- /profile display ----------------
-    @app_commands.command(name="display", description="See the characters (and dupes) you or another user have unlocked.")
-    @app_commands.describe(user="Whose profile to see (default: yours)", private="Reply privately (default: True)")
-    async def display(self, interaction: discord.Interaction, user: Optional[discord.User] = None, private: bool = True):
+    # ---------------- /profile ----------------
+    @app_commands.command(name="profile", description="See the characters (and dupes) you or another member have unlocked.")
+    @app_commands.describe(member="Whose profile to see (default: yours)", private="Reply privately (default: True)")
+    async def profile(self, interaction: discord.Interaction, member: Optional[discord.User] = None, private: bool = True):
         self.store.note_username(interaction.user.id, interaction.user.name)   # para que la Activity pueda buscarte
         if not private:
             now, channel = time.time(), interaction.channel_id
@@ -140,7 +152,7 @@ class Profile(commands.GroupCog, name="profile"):
                 return
             self._public_cooldowns[channel] = now + PUBLIC_COOLDOWN
 
-        target = user or interaction.user
+        target = member or interaction.user
         if target.bot:
             await interaction.response.send_message("Bots don't play the game... yet.", ephemeral=True)
             return
@@ -154,19 +166,6 @@ class Profile(commands.GroupCog, name="profile"):
         entries, updated_at = self.store.get(target.id)
         view = ProfileView(interaction.user.id, target, entries, len(self.store.roster.items), updated_at)
         await reply(interaction, view=view, ephemeral=private)
-
-    # ---------------- /profile edit ----------------
-    @app_commands.command(name="edit", description="Edit your characters and dupes with a private panel.")
-    async def edit(self, interaction: discord.Interaction):
-        self.store.note_username(interaction.user.id, interaction.user.name)   # para que la Activity pueda buscarte
-        if not self.store.cached(interaction.user.id):
-            await interaction.response.defer(ephemeral=True)
-        try:
-            await self.store.load(interaction.user.id)
-        except ProfileUnavailable:
-            await reply(interaction, content=UNAVAILABLE, ephemeral=True)
-            return
-        await reply(interaction, view=BulkView(self.store, interaction.user.id), ephemeral=True)
 
 
 async def setup(bot: commands.Bot):

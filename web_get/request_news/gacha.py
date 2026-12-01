@@ -34,12 +34,13 @@ def _extract_ranges(text: str) -> List[tuple[int, int]]:
 def build_gacha_metadata(article: dict) -> Dict[str, Any]:
     """
     Construye:
-    {"metadata": {"banner": UNIX|None, "event": UNIX|None, "store": UNIX|None, "unit": [], "gear": []}}
+    {"metadata": {"banner_start": UNIX|None, "banner": UNIX|None, "event": UNIX|None, "store": UNIX|None, "unit": [], "gear": []}}
     """
     items = article.get("article_item") or []
     full_text = "\n".join(str(x) for x in items)
     lower_text = full_text.lower()
 
+    banner_start: int | None = None
     banner_end: int | None = None
     event_end: int | None = None
     store_end: int | None = None
@@ -50,7 +51,7 @@ def build_gacha_metadata(article: dict) -> Dict[str, Any]:
 
     if ranges:
         # Primer rango: siempre la disponibilidad del gacha/banner
-        banner_end = ranges[0][1]
+        banner_start, banner_end = ranges[0]
 
         if len(ranges) >= 2:
             second_end = ranges[1][1]
@@ -79,6 +80,7 @@ def build_gacha_metadata(article: dict) -> Dict[str, Any]:
 
     return {
         "metadata": {
+            "banner_start": banner_start,
             "banner": banner_end,
             "event": event_end,
             "store": store_end,

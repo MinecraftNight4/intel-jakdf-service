@@ -10,8 +10,10 @@ service/gacha) para que los cogs solo lean un JSON ya masticado.
           "article_uuid": "1004410",    # UUID de la noticia
           "article_type": 6,            # ID interno (ver EVENT_*; -1 = sin categoría)
           "article_name": "…",          # nombre limpio
+          "start_date": 1796353200,     # inicio aproximado (-1 = desconocido)
           "expire_date": 1796842799,    # cuándo se retira (-1 = sin fecha)
-          "extra_date": [1796353200]    # fechas extra útiles para ese modo de juego
+          "extra_date": [1796353200],   # fechas extra útiles para ese modo de juego
+          "extra_text": "ARMORED α, WOLF β"   # texto extra útil para ese evento ("" si no hay)
         }
       ],
       "sorting": [2, 0, 1]              # índices de "calendar": primero lo que termina antes
@@ -138,6 +140,27 @@ def _dates_for(kind: int, unix: List[int]) -> Tuple[int, List[int]]:
     return top, []          # raid activa, swarm disaster y cualquier otro
 
 
+_UNIPART_TYPES = ("armored", "caudata", "fungal", "wyvern", "wolf", "paraves", "plant", "mole", "lizard", "bovine", "spider", "ant")
+_UNIPART_GRADES = ("α", "β")
+
+
+def unipart_list(art: dict) -> str:
+    """Uniparts activas que nombra una noticia (MOP-UP): ``"ARMORED α, WOLF β"``; "" si no menciona ninguna."""
+    items = art.get("article_item") or []
+    text = "".join(str(x) for x in items).lower() if isinstance(items, list) else ""
+    found = []
+    for kind in _UNIPART_TYPES:
+        for grade in _UNIPART_GRADES:
+            if f"[{kind}-type unipart {grade}]" in text or f"[{kind}-type kaiju {grade}]" in text:
+                found.append(f"{kind.upper()} {grade}")
+    return ", ".join(found)
+
+
+def extra_text_for(kind: int, art: dict) -> str:
+    """Texto extra del evento. Hoy: las uniparts del MOP-UP."""
+    return unipart_list(art) if kind == EVENT_MOP_UP else ""
+
+
 def build_calendar(news: Dict[str, dict], now: Optional[int] = None) -> Dict[str, Any]:
     """Arma {"calendar": [...], "sorting": [...]} con los eventos que siguen vigentes."""
     now = int(now if now is not None else time.time())
@@ -157,8 +180,10 @@ def build_calendar(news: Dict[str, dict], now: Optional[int] = None) -> Dict[str
             "article_uuid": str(art.get("article_uuid") or ""),
             "article_type": kind,
             "article_name": clean_event_name(name),
+            "start_date": min(unix) if len(unix) > 1 else -1,   # inicio aproximado (-1 = desconocido)
             "expire_date": expire,
             "extra_date": extra,
+            "extra_text": extra_text_for(kind, art),
         })
 
     # Lo que termina antes, primero; lo que no tiene fecha (-1), al final.

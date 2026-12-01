@@ -9,14 +9,14 @@ from discord import ui
 from web_get.request_news import calendar as cal
 from .helpers import (
     fetchjson, now_as_unix, format_time_view, format_text_view,
-    generate_as_unix_day, event_get_unimaterial, NEWS_FILE
+    generate_as_unix_day
 )
 from .base import add_navigation_buttons
 
 DATE_FILE = cal.DATE_FILE
 
 
-def _event_text(ev: dict, relative: bool, now: int, free_permits_reset: int, news: dict) -> str:
+def _event_text(ev: dict, relative: bool, now: int, free_permits_reset: int) -> str:
     kind = ev.get("article_type", cal.EVENT_OTHER)
     name = ev.get("article_name") or ""
     expire = ev.get("expire_date", -1)
@@ -60,7 +60,8 @@ def _event_text(ev: dict, relative: bool, now: int, free_permits_reset: int, new
         return f"  - 📖 `🠟 {name} 🠟` \n      - {state}"
 
     if kind == cal.EVENT_MOP_UP:
-        material = event_get_unimaterial(news.get(ev.get("article_uuid"), {}))
+        parts = [p.strip() for p in (ev.get("extra_text") or "").split(",") if p.strip()]
+        material = ", ".join(f"`{p}`" for p in parts)
         return f"  - 🧟 `🠟 {name} 🠟` \n      - [🧵 Unipart(s): {material}]"
 
     if kind == cal.EVENT_BATTLE_AREA_LIMITED:
@@ -87,8 +88,6 @@ def panelbuilder_events(relative: bool = False) -> ui.LayoutView:
     date = fetchjson(DATE_FILE, {})
     events = date.get("calendar") or []
     order = date.get("sorting") or list(range(len(events)))
-    news = fetchjson(NEWS_FILE, {}) if any(
-        e.get("article_type") == cal.EVENT_MOP_UP for e in events) else {}
     now = now_as_unix()
     free_permits_reset = generate_as_unix_day(16)
 
@@ -105,7 +104,7 @@ def panelbuilder_events(relative: bool = False) -> ui.LayoutView:
         expire = ev.get("expire_date", -1)
         if expire not in groups:
             group_order.append(expire)
-        groups[expire].append(_event_text(ev, relative, now, free_permits_reset, news))
+        groups[expire].append(_event_text(ev, relative, now, free_permits_reset))
 
     #=================#
     #   EMBED BUIDER  #

@@ -1,8 +1,9 @@
 # cogs/squad/image.py
 """Imagen de /squad share con Typst: Python manda datos, ``share_template.typ`` decide como se ve.
 
-Requiere ``pip install typst``. Archivos que lee:
-  ``sys_save/profile/characters/{uuid}.webp``   icono de cada personaje
+Requiere ``pip install typst``. Los iconos de los personajes NO se guardan en el bot: se descargan de
+``ICON_URL`` (repo de respaldo en jsDelivr) a una carpeta temporal que se borra al terminar la imagen.
+Archivos locales que lee:
   ``sys_save/profile/icon/duo.png``            icono entre 1-2 y 3-4 de cada fila
   ``sys_save/profile/icon/and.png``            icono entre 2-3 de cada fila
   ``sys_save/profile/bungee-regular.ttf``      fuente del titulo
@@ -12,9 +13,15 @@ import colorsys
 import hashlib
 import json
 import os
+import shutil
 import struct
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
+
+import requests
 
 from ..element import color_for_char
 from .codec import Build
@@ -25,8 +32,9 @@ FONT_DIR = "sys_save/profile"
 TITLE_FONT = os.path.join(FONT_DIR, "bungee-regular.ttf")
 BODY_FONT = os.path.join(FONT_DIR, "gothic-regular.ttf")
 SEP_DIR = os.path.join(FONT_DIR, "icon")
-ICON_DIR = "sys_save/profile/characters"
-ICON_EXT = ".png"
+ICON_URL = "https://cdn.jsdelivr.net/gh/MinecraftNight4/jakdf-backup-data@HEAD/roster_unit/{uuid}.png"
+ICON_TTL = 3600                 # segundos que se recuerda un icono ya descargado (solo en memoria)
+TMP_ROOT = "sys_save"           # dentro de la raiz del proyecto: Typst solo lee archivos de ahi
 PPI = 144                       # 2x: nitido al verse en Discord
 
 
@@ -35,8 +43,38 @@ def _rooted(path: str) -> Optional[str]:
     return "/" + os.path.relpath(path).replace(os.sep, "/") if os.path.isfile(path) else None
 
 
-def icon_path(uuid: int) -> Optional[str]:
-    return _rooted(os.path.join(ICON_DIR, f"{uuid}{ICON_EXT}"))
+_icon_cache: Dict[int, tuple] = {}      # uuid -> (momento, bytes)
+
+
+def _download_icon(uuid: int) -> Optional[bytes]:
+    hit = _icon_cache.get(uuid)
+    if hit and time.time() - hit[0] < ICON_TTL:
+        return hit[1]
+    try:
+        reply = requests.get(ICON_URL.format(uuid=uuid), timeout=10)
+        if reply.status_code != 200 or not reply.content:
+            return None
+        _icon_cache[uuid] = (time.time(), reply.content)
+        return reply.content
+    except requests.RequestException:
+        return None
+
+
+def fetch_icons(uuids: Iterable[int], folder: str) -> Dict[int, str]:
+    """Descarga los iconos a ``folder`` y devuelve {uuid: ruta estilo Typst}. Los que fallan no aparecen."""
+    wanted = sorted({u for u in uuids if u})
+    found: Dict[int, str] = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for uuid, blob in zip(wanted, pool.map(_download_icon, wanted)):
+            if not blob:
+                continue
+            path = os.path.join(folder, f"{uuid}.png")
+            with open(path, "wb") as fh:
+                fh.write(blob)
+            rooted = _rooted(path)
+            if rooted:
+                found[uuid] = rooted
+    return found
 
 
 @lru_cache(maxsize=256)
@@ -76,21 +114,23 @@ def font_family(path: str, default: str = "DejaVu Sans") -> str:
     return default
 
 
-def _cell(slot: int, uuid: int, by_uuid: Dict[int, dict]) -> dict:
+def _cell(slot: int, uuid: int, by_uuid: Dict[int, dict], icons: Dict[int, str]) -> dict:
     char = by_uuid.get(uuid) if uuid else None
     if char:
-        return {"slot": slot, "image": icon_path(uuid), "prefix": char["prev_name"], "name": char["full_name"],
+        return {"slot": slot, "image": icons.get(uuid), "prefix": char["prev_name"], "name": char["full_name"],
                 "color": color_for_char(char, prefix_color(char["prev_name"]))}
     return {"slot": slot, "image": None, "prefix": "", "name": EMPTY_NAME if not uuid else f"Unknown #{uuid}",
             "color": "#ffffff"}
 
 
-def build_data(build: Build, by_uuid: Dict[int, dict], creator: str, account: Optional[str]) -> dict:
-    """Lo unico que ve la plantilla. ``creator``/``account``: nombres de usuario (sin ``@``)."""
+def build_data(build: Build, by_uuid: Dict[int, dict], creator: str, account: Optional[str],
+               icons: Optional[Dict[int, str]] = None) -> dict:
+    """Lo unico que ve la plantilla. ``creator``/``account``: nombres de usuario (sin ``@``). ``icons``: ver fetch_icons."""
+    icons = icons or {}
     title = f"BUILD MADE BY @{creator}"
     if build.account_id:
         title += f" - @{account or build.account_id} ACCOUNT"
-    cells: List[dict] = [_cell(i + 1, u, by_uuid) for i, u in enumerate(build.slots)]
+    cells: List[dict] = [_cell(i + 1, u, by_uuid, icons) for i, u in enumerate(build.slots)]
     return {
         "title": title, "description": build.description or None, "cells": cells,
         "fonts": {"title": font_family(TITLE_FONT), "body": font_family(BODY_FONT)},
@@ -105,3 +145,14 @@ def render_png(data: dict) -> bytes:
         TEMPLATE, format="png", ppi=PPI, root=".",
         font_paths=[FONT_DIR], sys_inputs={"data": json.dumps(data, ensure_ascii=False)},
     )
+
+
+def render_build(build: Build, by_uuid: Dict[int, dict], creator: str, account: Optional[str]) -> bytes:
+    """Descarga los iconos, dibuja la imagen y borra los archivos temporales. Bloquea: usar ``asyncio.to_thread``."""
+    os.makedirs(TMP_ROOT, exist_ok=True)
+    folder = tempfile.mkdtemp(prefix="squad_", dir=TMP_ROOT)
+    try:
+        icons = fetch_icons(build.slots, folder)
+        return render_png(build_data(build, by_uuid, creator, account, icons))
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)

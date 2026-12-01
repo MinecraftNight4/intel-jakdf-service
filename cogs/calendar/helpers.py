@@ -90,19 +90,6 @@ def format_full_text(art: dict) -> str:
 
 
 
-def event_get_unimaterial(art: dict) -> str:
-    txt = format_full_text(art)
-    ls1 = ["armored", "caudata", "fungal", "wyvern", "wolf", "paraves", "plant", "mole", "lizard", "bovine", "spider", "wyvern", "ant"]
-    ls2 = ["α", "β"]
-    out = []
-    for da1 in ls1:
-        for da2 in ls2:
-            if ((f"[{da1}-type unipart {da2}]") in txt) or ((f"[{da1}-type kaiju {da2}]") in txt):
-                out.append(f"`{da1.upper()} {da2}`")
-    return (", ".join(dict.fromkeys(x for x in out)))
-
-
-
 def _roadmap_end(rmap_entry: dict, xcom_entry: Optional[dict]) -> Optional[int]:
     """``ends_at`` del roadmap (rmap.json); si falta, el mayor unix listado, y como último recurso el de xcom.json."""
     ends = (rmap_entry or {}).get("ends_at")
