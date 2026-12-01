@@ -60,6 +60,9 @@ NEWS_LINK = "https://info.kj8-thegame.com/news/{uuid}?language=en"
 THUMB_W, THUMB_H = 480, 270  # miniaturas siempre 16:9
 THUMB_QUALITY = 70
 IMAGE_TIMEOUT = 15
+LOGO_BOX = (640, 360)         # article_logo: cabe en este recuadro, conserva la proporción
+LOGO_QUALITY = 60
+RMAP_FILE = "sys_save/http/rmap.json"
 GITHUB_TIMEOUT = 20
 GITHUB_API = "https://api.github.com"
 HEADERS = {"User-Agent": "kaijuno8_feed_testing | Discord: @mnight4"}
@@ -293,7 +296,7 @@ def download_thumbnail(url: Optional[str]) -> Optional[str]:
         return None
 
 
-def attach_images(entries: Dict[str, Optional[dict]], previous: Dict[str, Optional[dict]]) -> None:
+def attach_images(entries: Dict[str, Optional[dict]], previous: Dict[str, Optional[dict]], logos: Optional[Dict[str, str]] = None) -> None:
     """
     Reutiliza la miniatura de la ejecución anterior cuando el id no cambió
     (así el hash temporal de la URL original no importa). Solo descarga lo nuevo.
@@ -303,32 +306,134 @@ def attach_images(entries: Dict[str, Optional[dict]], previous: Dict[str, Option
         for e in (previous or {}).values()
         if isinstance(e, dict) and (e.get("entry") or e.get("id")) and is_thumbnail_16_9(e.get("icon") or e.get("image"))
     }
+    logos = logos if logos is not None else {}
     fetched: Dict[str, Optional[str]] = {}
     for entry in entries.values():
         if not entry:
             continue
         uid = str(entry["entry"])
+        src = entry.get("image_src")
+        raw: Optional[bytes] = None
         if uid not in cache and uid not in fetched:
-            fetched[uid] = download_thumbnail(entry.get("image_src"))
+            raw = download_bytes(src)                      # una sola descarga para miniatura y logo
+            fetched[uid] = make_thumbnail(raw) if raw else None
         icon = cache.get(uid) or fetched.get(uid)
+        attach_logo(entry, uid, src, logos, raw)           # article_logo: solo la primera vez que se ve el UUID
         entry.pop("image_src", None)
         if icon:
             entry["icon"] = icon
 
 
+
+# -------------------------------------------------
+# LOGOS (article_logo): WebP comprimido en base64 (sin prefijo "data:"), guardado UNA sola vez por UUID
+# -------------------------------------------------
+def compress_logo(data: bytes) -> Optional[str]:
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as img:
+            img.seek(0)
+            img = img.convert("RGBA")
+            img.thumbnail(LOGO_BOX)
+            out = io.BytesIO()
+            img.save(out, "WEBP", quality=LOGO_QUALITY, method=6)
+    except Exception as e:
+        log(f"[PUBLISH]: Logo compress failed: {e}", "feed", level="CRIT", show=False)
+        return None
+    return base64.b64encode(out.getvalue()).decode("ascii")
+
+
+def download_bytes(url: Optional[str]) -> Optional[bytes]:
+    if not url or not str(url).startswith(("http://", "https://")):
+        return None
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=IMAGE_TIMEOUT, allow_redirects=True)
+        return resp.content if resp.status_code == 200 and resp.content else None
+    except Exception as e:
+        log(f"[PUBLISH]: Image download failed [{url}]: {e}", "feed", level="CRIT", show=False)
+        return None
+
+
+def logo_cache(*sources: Any) -> Dict[str, str]:
+    """{id: article_logo} de lo ya publicado (last.json, date.json): un UUID conocido no se vuelve a descargar."""
+    cache: Dict[str, str] = {}
+
+    def visit(item: Any) -> None:
+        if isinstance(item, dict):
+            uid = item.get("entry") or item.get("article_uuid") or item.get("read_uuid")
+            if uid and item.get("article_logo"):
+                cache[str(uid)] = item["article_logo"]
+            for value in item.values():
+                if isinstance(value, (dict, list)):
+                    visit(value)
+        elif isinstance(item, list):
+            for value in item:
+                visit(value)
+
+    for source in sources:
+        visit(source)
+    return cache
+
+
+def attach_logo(item: dict, uid: str, src: Optional[str], cache: Dict[str, str], bytes_hint: Optional[bytes] = None) -> None:
+    """Pone ``article_logo`` en ``item``: del caché si el UUID ya se vio; si no, se descarga y comprime (una vez)."""
+    uid = str(uid)
+    if uid not in cache:
+        data = bytes_hint or download_bytes(src)
+        logo = compress_logo(data) if data else None
+        if not logo:
+            return
+        cache[uid] = logo
+    item["article_logo"] = cache[uid]
+
+
+# -------------------------------------------------
+# ROADMAP ACTIVOS (last.json -> calendar.future)
+# -------------------------------------------------
+def build_future(xcom: dict, rmap: dict, now: int, cache: Dict[str, str]) -> List[dict]:
+    """
+    Un elemento por roadmap que todavía no terminó:
+        {"article_uuid": id del tweet, "article_logo": base64, "display_list": [{"timestamp": unix, "text": "..."}]}
+    ``display_list`` es todo lo que hay en ``format`` del roadmap (solo fechas futuras, ordenadas).
+    """
+    posts: Dict[str, dict] = {}
+    for account in (xcom or {}).values():
+        for rid, entry in ((account or {}).get("roadmap") or {}).items():
+            posts[str(rid)] = entry
+    out: List[tuple] = []
+    for rid, done in (rmap or {}).items():
+        entry = posts.get(str(rid)) or {}
+        display = []
+        for ts_str, text in (done.get("format") or {}).items():
+            ts = as_int(ts_str)
+            if ts > now:
+                display.append({"timestamp": ts, "text": str(text)})
+        if not display:
+            continue                                     # terminado o sin transcribir
+        display.sort(key=lambda d: d["timestamp"])
+        item = {"article_uuid": str(rid), "display_list": display}
+        attach_logo(item, str(rid), entry.get("preview"), cache)
+        item = {"article_uuid": item["article_uuid"], "article_logo": item.get("article_logo", ""), "display_list": display}
+        out.append((as_int(entry.get("ends_at")) or display[-1]["timestamp"], item))
+    out.sort(key=lambda t: t[0])
+    return [item for _, item in out]
+
 # -------------------------------------------------
 # CHECKSUM (sin imágenes: sus URLs/bytes no deben provocar subidas)
 # -------------------------------------------------
-def checksum(news_list: Dict[str, Optional[dict]]) -> str:
+def checksum(news_list: Dict[str, Optional[dict]], future: Optional[List[dict]] = None) -> str:
     stable = {}
     for role in ROLES:
         e = news_list.get(role)
         if e is None:
             stable[role] = None
             continue
-        item = {k: v for k, v in e.items() if k != "icon"}
+        item = {k: v for k, v in e.items() if k not in ("icon", "article_logo")}
         item["has_image"] = bool(e.get("icon"))
         stable[role] = item
+    if future:
+        stable["_future"] = [{"id": f["article_uuid"], "list": f["display_list"], "has_logo": bool(f.get("article_logo"))} for f in future]
     raw = json.dumps(stable, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -404,19 +509,21 @@ def publish_sync(now: Optional[int] = None) -> str:
 
     previous = load_json(LAST_FILE, {})
     entries = select_entries(news, xcom, now)
-    attach_images(entries, previous.get("news_list") or {})
+    logos = logo_cache(previous.get("news_list"), (previous.get("calendar") or {}).get("future"), load_json(DATE_2GIT_FILE, {}))
+    attach_images(entries, previous.get("news_list") or {}, logos)
+    future = build_future(xcom, load_json(RMAP_FILE, {}), now, logos)
 
-    new_sum = checksum(entries)
+    new_sum = checksum(entries, future)
     sent_sum = previous.get("last_checksum_sent")
     if new_sum == sent_sum:
         return "unchanged"
 
-    payload = {"last_checksum_sent": new_sum, "news_list": entries}
+    payload = {"last_checksum_sent": new_sum, "news_list": entries, "calendar": {"future": future}}
     ok = upload(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
 
     # Si la subida falla (o no hay token) se guarda lo nuevo pero con el checksum
     # anterior: en el próximo ciclo se vuelve a intentar.
-    local = {"last_checksum_sent": new_sum if ok else sent_sum, "news_list": entries}
+    local = {"last_checksum_sent": new_sum if ok else sent_sum, "news_list": entries, "calendar": {"future": future}}
     if local != previous:
         save_json(LAST_FILE, local)
     return "uploaded" if ok else ("saved" if _target() is None else "failed")
@@ -425,7 +532,7 @@ def publish_sync(now: Optional[int] = None) -> str:
 # -------------------------------------------------
 # RESPALDO DEL CALENDARIO (sys_save/2git/date.json)
 # -------------------------------------------------
-def build_date_backup(news: dict, date: dict, now: int) -> Dict[str, Any]:
+def build_date_backup(news: dict, date: dict, now: int, logos: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """{"gacha": [...gachas vigentes], "event": [...copia de date.json → calendar]}"""
     gacha: List[dict] = []
     for art in news.values():
@@ -450,8 +557,18 @@ def build_date_backup(news: dict, date: dict, now: int) -> Dict[str, Any]:
             "store_end": store_end,
         })
     gacha.sort(key=lambda g: g["read_uuid"])
-    events = date.get("calendar") if isinstance(date.get("calendar"), list) else []
+    events = [dict(e) for e in (date.get("calendar") if isinstance(date.get("calendar"), list) else [])]
+    src_of = {str(a.get("article_uuid")): a.get("article_logo") for a in news.values() if a.get("article_uuid")}
+    if logos is not None:                                # article_logo: solo se descarga la primera vez que se ve el UUID
+        for item, key in [(g, "read_uuid") for g in gacha] + [(e, "article_uuid") for e in events]:
+            uid = str(item.get(key) or "")
+            if uid:
+                attach_logo(item, uid, src_of.get(uid), logos)
     return {"gacha": gacha, "event": events}
+
+
+def _without_logos(calendar: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: [{a: b for a, b in i.items() if a != "article_logo"} for i in v] for k, v in calendar.items()}
 
 
 def calendar_checksum(calendar: Dict[str, Any]) -> str:
@@ -467,9 +584,10 @@ def publish_date_sync(now: Optional[int] = None) -> str:
     if not news or not date:
         return "unchanged"
 
-    calendar = build_date_backup(news, date, now)
-    new_sum = calendar_checksum(calendar)
     previous = load_json(DATE_2GIT_FILE, {})
+    logos = logo_cache(previous, load_json(LAST_FILE, {}))
+    calendar = build_date_backup(news, date, now, logos)
+    new_sum = calendar_checksum(_without_logos(calendar))
     sent_sum = previous.get("last_checksum_sent")
     if new_sum == sent_sum:
         return "unchanged"
