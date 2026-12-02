@@ -5,7 +5,8 @@ El bot no guarda nada: todo lo que hace falta para mostrar o editar la build va 
 
 Bytes: [cabecera][creador: 8][cuenta de referencia: 8, opcional][uuid de cada casilla]
        [largo: 2 + descripcion comprimida con zlib, opcional][crc: 2]  →  base64 url-safe sin '='
-  cabecera = version<<4 | 1 si son 16 casillas | 2 si algun uuid pasa de 255 (2 bytes por uuid, si no 1)
+  cabecera = version<<4 (1; los codigos de 8 casillas usan version 2, la cabecera no tiene bits libres)
+                        | 1 si son 16 casillas | 2 si algun uuid pasa de 255 (2 bytes por uuid, si no 1)
                         | 4 si usa la cuenta de otro usuario | 8 si tiene descripcion
   uuid 0 = casilla vacia. Sin descripcion un codigo de 16 casillas mide unos 40 caracteres.
 """
@@ -14,9 +15,10 @@ import zlib
 from typing import List, NamedTuple, Optional
 
 VERSION = 1
+VERSION_X8 = 2                # los codigos de 8 casillas llevan version 2; los de 4 y 16 no cambian
 MAX_DESCRIPTION = 240
 MAX_NEWLINES = 10             # saltos de linea que admite la descripcion
-SLOT_COUNTS = (4, 16)
+SLOT_COUNTS = (4, 8, 16)
 _F_WIDE16, _F_WIDE_UUID, _F_ACCOUNT, _F_DESC = 1, 2, 4, 8
 
 
@@ -55,10 +57,10 @@ def _checksum(body: bytes) -> bytes:
 
 def encode(creator_id: int, slots: List[int], account_id: Optional[int] = None, description: str = "") -> str:
     if len(slots) not in SLOT_COUNTS:
-        raise ValueError("a build has 4 or 16 slots")
+        raise ValueError("a build has 4, 8 or 16 slots")
     description = fit_description(description)
     wide = any(uuid > 255 for uuid in slots)
-    head = (VERSION << 4) | (_F_WIDE16 if len(slots) == 16 else 0) | (_F_WIDE_UUID if wide else 0) \
+    head = ((VERSION_X8 if len(slots) == 8 else VERSION) << 4) | (_F_WIDE16 if len(slots) == 16 else 0) | (_F_WIDE_UUID if wide else 0) \
         | (_F_ACCOUNT if account_id else 0) | (_F_DESC if description else 0)
     body = bytes([head]) + creator_id.to_bytes(8, "big")
     if account_id:
@@ -80,13 +82,14 @@ def decode(code: str) -> Build:
         raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
     except Exception:
         raise CodeError("that doesn't look like a squad code")
-    if len(raw) < 13 or raw[0] >> 4 != VERSION:
+    if len(raw) < 13 or raw[0] >> 4 not in (VERSION, VERSION_X8):
         raise CodeError("that doesn't look like a squad code")
     body, crc = raw[:-2], raw[-2:]
     if _checksum(body) != crc:
         raise damaged
     flags = raw[0]
-    count, width = (16 if flags & _F_WIDE16 else 4), (2 if flags & _F_WIDE_UUID else 1)
+    count = 8 if raw[0] >> 4 == VERSION_X8 else (16 if flags & _F_WIDE16 else 4)
+    width = 2 if flags & _F_WIDE_UUID else 1
     pos = 1
     creator = int.from_bytes(body[pos:pos + 8], "big")
     pos += 8
