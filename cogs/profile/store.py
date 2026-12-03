@@ -1,7 +1,7 @@
 # cogs/profile/store.py
 """Datos de /profile. Sin dependencias de discord, para poder probarlo solo.
 
-- Roster (lista de personajes): ``sys_save/profile/roster.json``, se edita a mano.
+- Roster (lista de personajes): ``manifest_character.json`` del repo de datos, descargado a ``sys_save/profile/``.
   El ``uuid`` es lo que se guarda por usuario: se puede renombrar un personaje o cambiar su
   icono sin perder datos. Los cambios al archivo se detectan solos (sin reiniciar el bot).
 - Perfiles de usuarios: UN texto por usuario (``codec.pack``), no una fila por personaje.
@@ -19,10 +19,12 @@ from contextlib import closing
 from typing import Dict, List, Optional, Tuple
 
 from . import codec
+from .. import manifest
+from ..icons import UNIT_ICON
 from .codec import MAX_DUPES
 from .remote import RemoteError, TursoRemote, normalize_username
 
-ROSTER_FILE = "sys_save/profile/roster.json"
+ROSTER_FILE = "sys_save/profile/manifest_character.json"       # copia local de manifest/manifest_character.json
 DB_FILE = "sys_save/profile/profile.db"
 
 LOCKED = -1                 # "estado" para quitar el personaje (bloqueado)
@@ -56,43 +58,42 @@ class ProfileUnavailable(Exception):
 PER_PAGE = 4        # personajes por pestana del panel /profile edit
 
 
-def _split_name(name: str) -> Tuple[str, str]:
-    """``[Titulo] Nombre`` → (``[Titulo]``, ``Nombre``)."""
-    head, sep, tail = name.partition("] ")
-    return (head + "]", tail) if sep and head.startswith("[") else ("", name)
-
-
-def _bracketed(text: str) -> str:
-    text = (text or "").strip()
-    return f"[{text.strip('[]')}]" if text else ""
-
-
 class Roster:
-    """Personajes de ``profile_roster.json`` (se recargan si el archivo cambia).
+    """Personajes de ``manifest_character.json`` (se recargan si el archivo cambia).
 
-    Cada personaje: ``full_name`` (nombre base), ``prev_name`` (alias, el ``[Titulo]``),
-    ``name`` (``[Titulo] Nombre``), ``icon`` y ``uuid``. Tambien se aceptan los nombres
-    ``real_name``/``pref_name``, y basta con ``name`` para que se completen los demas.
+    Cada personaje: ``full_name`` (nombre base), ``prev_name`` (``[Titulo]``), ``name`` (``[Titulo] Nombre``),
+    ``icon`` (emoji del bot; ver ``icons.UNIT_ICON``), ``uuid`` (``entry_uuid``), ``rarity``, ``damage_type`` y ``element``.
 
-    Al cargar el bot el archivo se reescribe con tres listas derivadas, que siempre se
-    recalculan a partir de los personajes (editarlas a mano no sirve de nada):
-      ``page_list``        uuid de los personajes de cada pestana del panel, ``PER_PAGE`` por pestana
-      ``name_list``        nombres base (sin prefijo ni repetir) de cada pestana, en el mismo
-                           orden que ``page_list``: el indice del panel solo los une con comas
-      ``squad_name_list``  nombre base de CADA personaje, indexado por uuid: el de ``uuid`` esta en
-                           ``squad_name_list[uuid - 1]`` (para /squad; hueco = "" si falta un uuid)
+    Listas derivadas (solo en memoria; el archivo es del repo de datos y NO se reescribe):
+      ``pages``        uuid de los personajes de cada pestana del panel, ``PER_PAGE`` por pestana
+      ``names``        nombres base (sin prefijo ni repetir) de cada pestana, en el mismo orden que ``pages``
+      ``squad_names``  {uuid: nombre base} de CADA personaje
     """
 
     def __init__(self, path: str = ROSTER_FILE):
         self.path = path
         self._mtime = None
+        self._synced = 0.0
         self.raw: List[dict] = []                # en el orden del archivo
         self.items: List[dict] = []              # ordenados por personaje y luego por alias
         self.by_uuid: Dict[int, dict] = {}
-        self.names: List[List[str]] = []         # = name_list
-        self.pages: List[List[int]] = []         # = page_list
-        self.squad_names: List[str] = []         # = squad_name_list
+        self.names: List[List[str]] = []
+        self.pages: List[List[int]] = []
+        self.squad_names: Dict[int, str] = {}
         self.reload_if_changed()
+
+    def sync_remote(self, timeout: float = 10) -> bool:
+        """Descarga el manifiesto del repo de datos y recarga. Bloquea: usar ``asyncio.to_thread``. True si cambio."""
+        self._synced = time.time()
+        try:
+            changed = manifest.download("character", timeout, dest=self.path)
+        except Exception:
+            return False                   # sin red: se queda la copia local
+        self.reload_if_changed()
+        return changed
+
+    def sync_due(self, every: float = manifest.REFRESH_SECONDS) -> bool:
+        return time.time() - self._synced >= every
 
     def reload_if_changed(self) -> None:
         try:
@@ -106,9 +107,8 @@ class Roster:
                 data = json.load(fh)
         except Exception:
             return                      # archivo a medio editar: se conserva la lista anterior
-        entries = data.get("characters") if isinstance(data, dict) else data
         raw, seen = [], set()
-        for entry in entries if isinstance(entries, list) else []:
+        for entry in manifest.entries_of(data, "characters"):
             char = self._normalize(entry)
             if char and char["uuid"] not in seen:
                 seen.add(char["uuid"])
@@ -119,62 +119,22 @@ class Roster:
         self.by_uuid = {c["uuid"]: c for c in self.items}
         self.pages = [[c["uuid"] for c in self.items[i:i + PER_PAGE]] for i in range(0, len(self.items), PER_PAGE)]
         self.names = [list(dict.fromkeys(self.by_uuid[u]["full_name"] for u in page)) for page in self.pages]
-        top = max(self.by_uuid, default=0)
-        self.squad_names = [self.by_uuid[u]["full_name"] if u in self.by_uuid else "" for u in range(1, top + 1)]
+        self.squad_names = {c["uuid"]: c["full_name"] for c in self.items}
 
     @staticmethod
     def _normalize(entry) -> Optional[dict]:
-        if not isinstance(entry, dict) or not isinstance(entry.get("uuid"), int):
+        char = manifest.normalize_character(entry)
+        if not char:
             return None
-        full = str(entry.get("full_name") or entry.get("real_name") or "").strip()
-        prev = _bracketed(str(entry.get("prev_name") or entry.get("pref_name") or ""))
-        name = str(entry.get("name") or "").strip()
-        if name and not full:
-            prev, full = _split_name(name) if not prev else (prev, _split_name(name)[1])
-        if not full:
-            return None
-        char = {k: v for k, v in entry.items() if k not in ("real_name", "pref_name")}
-        char.update(full_name=full, prev_name=prev, name=name or f"{prev} {full}".strip(),
-                    icon=str(entry.get("icon") or "🔹"))
-        # orden de claves estable: las nuevas primero, el resto como estaba
+        char["icon"] = UNIT_ICON.get(char["uuid"]) or "🔹"
         order = ["full_name", "prev_name", "name", "icon", "uuid"]
         return {**{k: char[k] for k in order}, **{k: v for k, v in char.items() if k not in order}}
 
     def rewrite(self) -> bool:
-        """Escribe el archivo con ``characters`` + las listas derivadas. True si cambio algo."""
-        if self._mtime is None:                   # no hay archivo legible: no se inventa uno
-            return False
-        indent = lambda text: text.replace("\n", "\n\t")
-        def rows(lists):                          # una pestana por linea
-            return "[\n\t\t" + ",\n\t\t".join(json.dumps(item, ensure_ascii=False) for item in lists) + "\n\t]"
-
-        def flat(items, per_line=4):                # un solo array, varios elementos por linea
-            lines = [", ".join(json.dumps(x, ensure_ascii=False) for x in items[i:i + per_line])
-                     for i in range(0, len(items), per_line)]
-            return "[\n\t\t" + ",\n\t\t".join(lines) + "\n\t]"
-
-        parts = [
-            '"characters": ' + indent(json.dumps(self.raw, ensure_ascii=False, indent="\t")),
-            '"page_list": ' + rows(self.pages),
-            '"name_list": ' + rows(self.names),
-            '"squad_name_list": ' + flat(self.squad_names),
-        ]
-        text = "{\n\t" + ",\n\t".join(parts) + "\n}\n"
-        try:
-            with open(self.path, encoding="utf-8", newline="") as fh:
-                if fh.read().replace("\r\n", "\n") == text:
-                    return False
-        except OSError:
-            pass
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8", newline="") as fh:
-            fh.write(text)
-        os.replace(tmp, self.path)
-        self._mtime = os.path.getmtime(self.path)
-        return True
+        """Antes escribia el archivo con listas derivadas. Ahora el manifiesto es del repo de datos: no se toca."""
+        return False
 
 
-_COLS = "data, updated_at, synced, fetched_at, dirty_since, touched"
 _UPSERT_LOCAL = (
     "INSERT INTO profiles(user_id, data, updated_at, synced, fetched_at, dirty_since, touched) "
     "VALUES(?, ?, ?, NULL, ?, ?, ?) "
@@ -203,7 +163,6 @@ class ProfileStore:
 
     def __init__(self, roster_file: str = ROSTER_FILE, db_file: str = DB_FILE, remote="env", clock=time.time):
         self.roster = Roster(roster_file)
-        self.roster.rewrite()          # al cargar el bot: completa campos y regenera names/pages
         self.db_file = db_file
         self.clock = clock
         self.remote = TursoRemote.from_env() if remote == "env" else remote
@@ -217,7 +176,6 @@ class ProfileStore:
                 db.executescript(_SCHEMA)
                 if "username" not in [r[1] for r in db.execute("PRAGMA table_info(profiles)")]:
                     db.execute("ALTER TABLE profiles ADD COLUMN username TEXT")      # bases creadas antes de la busqueda
-                self.legacy_imported = self._import_legacy(db)
                 if self.remote:
                     # perfiles creados antes de tener nube: se envian una vez
                     db.execute("UPDATE profiles SET dirty_since=1, touched=1 "
@@ -225,33 +183,6 @@ class ProfileStore:
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.db_file, timeout=10)
-
-    def _import_legacy(self, db: sqlite3.Connection) -> int:
-        """Pasa las tablas viejas (``users`` + ``owned``, una fila por personaje) al formato nuevo.
-
-        Las tablas viejas se renombran a ``legacy_*`` (queda una copia de seguridad que se puede borrar).
-        """
-        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if not {"users", "owned"} <= tables:
-            return 0
-        now = int(self.clock())
-        queued = 1 if self.remote else 0
-        owned: Dict[int, Dict[int, int]] = {}
-        for user_id, character, dupes in db.execute("SELECT user_id, character, dupes FROM owned"):
-            owned.setdefault(user_id, {})[character] = dupes
-        count = 0
-        for user_id, updated_at in db.execute("SELECT user_id, updated_at FROM users").fetchall():
-            data = codec.pack(owned.get(user_id, {}))
-            if data:
-                db.execute(
-                    "INSERT OR IGNORE INTO profiles(user_id, data, updated_at, synced, fetched_at, dirty_since, touched) "
-                    "VALUES(?, ?, ?, NULL, ?, ?, ?)", (user_id, data, updated_at, now, queued, queued))
-                count += 1
-        db.execute("DROP TABLE IF EXISTS legacy_owned")
-        db.execute("DROP TABLE IF EXISTS legacy_users")
-        db.execute("ALTER TABLE owned RENAME TO legacy_owned")
-        db.execute("ALTER TABLE users RENAME TO legacy_users")
-        return count
 
     # ---------------- copia local y nube ----------------
     @staticmethod

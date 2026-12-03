@@ -101,10 +101,12 @@ class Profile(commands.Cog, name="Profile"):
 
     async def cog_load(self):
         asyncio.create_task(asyncio.to_thread(self.store.warm))
+        self.manifest_loop.start()
         self.prune_loop.start()
         self.flush_loop.start()
 
     async def cog_unload(self):
+        self.manifest_loop.cancel()
         self.prune_loop.cancel()
         self.flush_loop.cancel()
         try:                                   # lo pendiente se envia antes de apagar
@@ -112,6 +114,15 @@ class Profile(commands.Cog, name="Profile"):
         except RemoteError as err:
             log(f"[PROFILE]: final flush failed, {self.store.pending()} profile(s) stay pending locally: {err}",
                 "profile", level="CRIT", show=False)
+
+    @tasks.loop(hours=1)
+    async def manifest_loop(self):
+        """Baja el manifiesto de personajes del repo de datos (al arrancar y cada hora); sin red queda la copia local."""
+        try:
+            if await asyncio.to_thread(self.store.roster.sync_remote):
+                log(f"[PROFILE]: character manifest updated ({len(self.store.roster.items)} characters)", "profile", show=False)
+        except Exception as err:
+            log(f"[PROFILE]: manifest download failed: {err}", "profile", level="WARN", show=False)
 
     @tasks.loop(seconds=30)
     async def flush_loop(self):

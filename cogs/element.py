@@ -1,5 +1,5 @@
 """
-Color de los prefijos de las unidades (``[Titulo]``), segun el PRIMER elemento (``element``) de la unidad en ``roster.json``; si no tiene, el primer ``damage_type``.
+Color de los prefijos de las unidades (``[Titulo]``), segun el PRIMER elemento (``element``) de la unidad en ``manifest_character.json``; si no tiene, el primer ``damage_type``.
 
 Los colores viven en ``sys_save/profile/prefix_colors.json`` (se crea con los valores de abajo si no existe y se
 recarga solo cuando lo editas)::
@@ -13,8 +13,10 @@ import json
 import os
 from typing import Dict, Iterable, Optional
 
+from .manifest import entries_of, normalize_character
+
 COLORS_FILE = "sys_save/profile/prefix_colors.json"
-ROSTER_FILE = "sys_save/profile/roster.json"
+ROSTER_FILE = "sys_save/profile/manifest_character.json"
 
 DEFAULT_COLORS: Dict[str, str] = {
     "water": "#73716b",
@@ -87,7 +89,7 @@ def color_for_types(types: Optional[Iterable[str]], fallback: str) -> str:
 
 
 def color_for_char(char: Optional[dict], fallback: str) -> str:
-    """``char``: una entrada de roster.json Manda ``element``; si no tiene (o no hay color para él), ``damage_type``."""
+    """``char``: una entrada del roster normalizado Manda ``element``; si no tiene (o no hay color para él), ``damage_type``."""
     if not char:
         return fallback
     return color_for_types(list(char.get("element") or []) + list(char.get("damage_type") or []), fallback)
@@ -96,16 +98,13 @@ def color_for_char(char: Optional[dict], fallback: str) -> str:
 def _index():
     data = _roster_file.get()
     if _roster_index["stamp"] is not data:
-        entries = data.get("characters") if isinstance(data, dict) else data
         by_name, by_pair = {}, {}
-        for char in entries if isinstance(entries, list) else []:
-            if not isinstance(char, dict):
+        for entry in entries_of(data, "characters"):
+            char = normalize_character(entry)
+            if not char:
                 continue
-            prefix = str(char.get("prev_name") or "").strip().lower()
-            full = str(char.get("full_name") or "").strip().lower()
-            by_pair.setdefault((prefix, full), char)
-            if char.get("name"):
-                by_name.setdefault(str(char["name"]).strip().lower(), char)
+            by_pair.setdefault((char["prev_name"].lower(), char["full_name"].lower()), char)
+            by_name.setdefault(char["name"].lower(), char)
         _roster_index.update(stamp=data, by_name=by_name, by_pair=by_pair)
     return _roster_index
 

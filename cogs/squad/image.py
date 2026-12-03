@@ -23,6 +23,7 @@ from typing import Dict, Iterable, List, Optional
 
 import requests
 
+from .. import manifest
 from ..element import color_for_char
 from .codec import Build
 from .render import EMPTY_NAME
@@ -32,7 +33,7 @@ FONT_DIR = "sys_save/profile"
 TITLE_FONT = os.path.join(FONT_DIR, "bungee-regular.ttf")
 BODY_FONT = os.path.join(FONT_DIR, "gothic-regular.ttf")
 SEP_DIR = os.path.join(FONT_DIR, "icon")
-ICON_URL = "https://cdn.jsdelivr.net/gh/MinecraftNight4/jakdf-backup-data@HEAD/roster_unit/{uuid}.png"
+ICON_URL = manifest.CDN + "/asset/character/{uuid}.png"
 ICON_TTL = 3600                 # segundos que se recuerda un icono ya descargado (solo en memoria)
 TMP_ROOT = "sys_save"           # dentro de la raiz del proyecto: Typst solo lee archivos de ahi
 PPI = 144                       # 2x: nitido al verse en Discord
