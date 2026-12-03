@@ -135,6 +135,7 @@ class Roster:
         return False
 
 
+_COLS = "data, updated_at, synced, fetched_at, dirty_since, touched"
 _UPSERT_LOCAL = (
     "INSERT INTO profiles(user_id, data, updated_at, synced, fetched_at, dirty_since, touched) "
     "VALUES(?, ?, ?, NULL, ?, ?, ?) "
